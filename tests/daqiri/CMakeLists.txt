@@ -471,6 +471,26 @@ if (WITH_IIOD_EMU
                    TIMEOUT
                    60)
 
+    # Regression test for tfcollins/datax_sdk_sdr#26: non-blocking
+    # iio_block_dequeue() over the binary protocol must not stay at -EBUSY.
+    add_executable(test_nonblock_dequeue test_nonblock_dequeue.c)
+    target_link_libraries(test_nonblock_dequeue PRIVATE iio)
+    add_dependencies(test_nonblock_dequeue iiod-emu)
+
+    add_test(NAME daqiri_nonblock_dequeue
+             COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/with_emu.sh
+                     ${XMLS}/fmcomms2.xml $<TARGET_FILE:test_nonblock_dequeue>)
+    set_tests_properties(
+        daqiri_nonblock_dequeue
+        PROPERTIES LABELS
+                   daqiri-emu
+                   ENVIRONMENT
+                   "IIOD_EMU=$<TARGET_FILE:iiod-emu>"
+                   RESOURCE_LOCK
+                   iiod-emu-30431
+                   TIMEOUT
+                   60)
+
     # iiod-emu --udp (built on Linux only) as the reference server: its
     # datagrams checked from a plain UDP socket bound where the loopback YAML's
     # engine listens, hence the second lock.
