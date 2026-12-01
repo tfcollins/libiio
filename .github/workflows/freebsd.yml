@@ -5,18 +5,19 @@ on: [push, pull_request]
 
 jobs:
   build:
-    runs-on: ubuntu-24.04  # vmactions/freebsd-vm installs qemu-kvm, which ubuntu-26.04 (ubuntu-latest) no longer ships
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: ["13.5"]
+        # FreeBSD 13 is end of life and its package repository is gone.
+        os: ["14.5", "15.1"]
     name: Test FreeBSD
     steps:
     - uses: actions/checkout@v5
     - name: Install libiio dependencies of FreeBSD
       id: test
-      uses: vmactions/freebsd-vm@v1.2.4
+      uses: vmactions/freebsd-vm@v1.6.0
       with:
         release: ${{ matrix.os }}
         usesh: true
