@@ -414,7 +414,9 @@ bool iiod_io_command_is_done(struct iiod_io *io)
 
 	iio_mutex_lock(priv->lock);
 
-	done = io->write_token && iio_task_is_done(io->write_token);
+	/* A NULL token means the command was already waited for (see
+	 * iiod_io_wait_for_command_done()): nothing is left to wait for. */
+	done = !io->write_token || iio_task_is_done(io->write_token);
 
 	if (!done && io->timeout_ms > 0) {
 		timeout_us = (uint64_t)io->timeout_ms * 1000;
