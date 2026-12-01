@@ -5,7 +5,7 @@ on: [push, pull_request]
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # vmactions/freebsd-vm installs qemu-kvm, which ubuntu-26.04 (ubuntu-latest) no longer ships
     timeout-minutes: 30
     strategy:
       fail-fast: false
