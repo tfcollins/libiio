@@ -72,6 +72,7 @@ struct iio_block *iio_buffer_stream_create_block(struct iio_buffer_stream *buf_s
 
 	block->buf_stream = buf_stream;
 	block->size = size;
+	block->bytes_used = size;
 
 	iio_mutex_lock(buf_stream->lock);
 	buf_stream->nb_blocks++;
@@ -152,8 +153,12 @@ int iio_block_enqueue(struct iio_block *block, size_t bytes_used, bool cyclic)
 	if (!bytes_used)
 		bytes_used = block->size;
 
-	if (ops->enqueue_block && block->pdata)
-		return ops->enqueue_block(block->pdata, bytes_used, cyclic);
+	if (ops->enqueue_block && block->pdata) {
+		err = ops->enqueue_block(block->pdata, bytes_used, cyclic);
+		if (!err)
+			block->bytes_used = bytes_used;
+		return err;
+	}
 
 	if (block->token) {
 		/* Already enqueued */
@@ -179,8 +184,19 @@ int iio_block_dequeue(struct iio_block *block, bool nonblock)
 	const struct iio_backend_ops *ops = buf_stream->buf->dev->ctx->ops;
 	struct iio_task_token *token;
 
-	if (ops->dequeue_block && block->pdata)
-		return ops->dequeue_block(block->pdata, nonblock);
+	if (ops->dequeue_block && block->pdata) {
+		int ret = ops->dequeue_block(block->pdata, nonblock);
+		ssize_t used;
+
+		if (ret || !ops->block_bytes_used || iio_buffer_is_output(buf_stream->buf))
+			return ret;
+
+		/* An input block can come back short (the DMA ended it early). */
+		used = ops->block_bytes_used(block->pdata);
+		if (used >= 0 && (size_t)used <= block->size)
+			block->bytes_used = (size_t)used;
+		return 0;
+	}
 
 	iio_mutex_lock(buf_stream->lock);
 	token = block->token;
@@ -199,6 +215,11 @@ int iio_block_dequeue(struct iio_block *block, bool nonblock)
 	}
 
 	return iio_task_sync(token, -1);
+}
+
+size_t iio_block_get_bytes_used(const struct iio_block *block)
+{
+	return block->bytes_used;
 }
 
 void *iio_block_start(const struct iio_block *block)

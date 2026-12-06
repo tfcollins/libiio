@@ -439,8 +439,11 @@ static int buffer_dequeue_block(void *priv, void *d)
 					buffer->pdata->fd_out, entry->dmabuf_fd, entry->bytes_used);
 		}
 
+		/* Only the bytes the hardware filled: an input block can
+		 * come back short. The response code is the payload length,
+		 * so a client reads exactly this much and can tell. */
 		data.ptr = iio_block_start(entry->block);
-		data.size = (char *)iio_block_end(entry->block) - (char *)data.ptr;
+		data.size = iio_block_get_bytes_used(entry->block);
 		nb_data++;
 
 		ret = data.size;

@@ -247,3 +247,5 @@ local:
 };
 
 LIBIIO_1.1 { global: iiod_client_udp_stream_setup; } LIBIIO_1.0;
+
+LIBIIO_1.2 { global: iio_block_get_bytes_used; iiod_client_block_bytes_used; } LIBIIO_1.1;

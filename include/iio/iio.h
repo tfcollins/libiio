@@ -1338,6 +1338,20 @@ __api int iio_block_enqueue(struct iio_block *block, size_t bytes_used, bool cyc
  * @return On error, a negative error code is returned */
 __api int iio_block_dequeue(struct iio_block *block, bool nonblock);
 
+/** @brief Get the number of bytes of valid data in a block
+ * @param block A pointer to an iio_block structure
+ * @return For an input block that was dequeued, the number of bytes the
+ * hardware filled, which can be less than the block's size when the DMA ended
+ * the block early (for instance on a gate or tlast). Otherwise the number of
+ * bytes given to the last iio_block_enqueue, or the block's size before the
+ * first enqueue.
+ *
+ * <b>NOTE:</b> iio_block_end and iio_block_foreach_sample still cover the
+ * whole block; only the first iio_block_get_bytes_used bytes hold samples.
+ * Backends that cannot report a short block (DMABUF, older iiod servers) report
+ * the full size. */
+__api size_t iio_block_get_bytes_used(const struct iio_block *block);
+
 /** @brief Retrieve a pointer to the iio_buffer_stream structure
  * @param block A pointer to an iio_block structure
  * @return A pointer to an iio_buffer_stream structure */

@@ -377,6 +377,7 @@ static const struct iio_backend_ops serial_ops = {
 	.refresh_format = serial_refresh_format,
 
 	.ping = serial_ping,
+	.block_bytes_used = iiod_client_block_bytes_used,
 };
 
 __api_export_if(WITH_SERIAL_BACKEND_DYNAMIC) const struct iio_backend iio_serial_backend = {

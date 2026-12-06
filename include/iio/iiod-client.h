@@ -84,6 +84,10 @@ __api int iiod_client_enqueue_block(struct iio_block_pdata *block, size_t bytes_
 
 __api int iiod_client_dequeue_block(struct iio_block_pdata *block, bool nonblock);
 
+/* Bytes of the last input dequeue's payload (short when the server's DMA ended
+ * the block early); -ENOSYS for an output block. */
+__api ssize_t iiod_client_block_bytes_used(struct iio_block_pdata *block);
+
 __api ssize_t iiod_client_readbuf(struct iiod_client_buffer_pdata *pdata, void *dst, size_t len);
 __api ssize_t iiod_client_writebuf(
 		struct iiod_client_buffer_pdata *pdata, const void *src, size_t len);

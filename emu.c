@@ -45,6 +45,10 @@ struct iio_buffer_pdata {
 	struct iio_mutex *file_lock;
 	struct iio_cond *file_ready;
 	bool file_is_ready;
+	/* IIO_EMU_RX_SHORT_EOF set at enable: an input block that reaches the
+	 * end of the data file comes back short instead of wrapping (a DMA
+	 * ending a block early), and the next one starts over. */
+	bool short_eof;
 };
 
 struct iio_block_pdata {
@@ -53,6 +57,7 @@ struct iio_block_pdata {
 	size_t size;
 	bool queued;
 	size_t bytes_to_process;
+	size_t bytes_filled; /* input: valid bytes after the last dequeue */
 };
 
 struct iio_register_entry {
@@ -1428,6 +1433,7 @@ static int emu_enable_buffer(
 	}
 	free(path);
 
+	pdata->short_eof = !is_output && getenv("IIO_EMU_RX_SHORT_EOF") != NULL;
 	pdata->file_is_ready = true;
 	iio_cond_signal(pdata->file_ready);
 	iio_mutex_unlock(pdata->file_lock);
@@ -1521,8 +1527,12 @@ static int emu_dequeue_block(struct iio_block_pdata *pdata, bool nonblock)
 	} else {
 		/* RX: read from current file position, naturally advances */
 		n = fread(pdata->data, 1, bytes_used, file);
+		pdata->bytes_filled = bytes_used;
 
-		if (n < bytes_used) {
+		if (n && n < bytes_used && pdata->buf->short_eof) {
+			fseek(file, 0, SEEK_SET);
+			pdata->bytes_filled = n;
+		} else if (n < bytes_used) {
 			fseek(file, 0, SEEK_SET);
 			n2 = fread((char *)pdata->data + n, 1, bytes_used - n, file);
 			if (n2 == 0)
@@ -1532,6 +1542,16 @@ static int emu_dequeue_block(struct iio_block_pdata *pdata, bool nonblock)
 
 	pdata->queued = false;
 	return 0;
+}
+
+static ssize_t emu_block_bytes_used(struct iio_block_pdata *pdata)
+{
+	const struct iio_buffer *buf = iio_device_get_buffer(pdata->buf->dev, pdata->buf->idx);
+
+	if (iio_buffer_is_output(buf))
+		return -ENOSYS;
+
+	return (ssize_t)pdata->bytes_filled;
 }
 
 static int emu_ping(struct iio_context *ctx)
@@ -1558,6 +1578,7 @@ static const struct iio_backend_ops emu_ops = {
 	.reg_read = emu_reg_read,
 	.reg_write = emu_reg_write,
 	.ping = emu_ping,
+	.block_bytes_used = emu_block_bytes_used,
 };
 
 __api_export_if(WITH_EMU_BACKEND_DYNAMIC) const struct iio_backend iio_emu_backend = {

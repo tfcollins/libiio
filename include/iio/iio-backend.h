@@ -144,6 +144,11 @@ struct iio_backend_ops {
 
 	/* Connection liveness test */
 	int (*ping)(struct iio_context *ctx);
+
+	/* Bytes of valid data in a block after a successful dequeue (an input
+	 * block can come back short), or a negative error when the backend
+	 * cannot tell, in which case the enqueued size is kept. */
+	ssize_t (*block_bytes_used)(struct iio_block_pdata *pdata);
 };
 
 /**

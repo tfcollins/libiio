@@ -75,6 +75,7 @@ struct iio_block_pdata {
 
 	size_t size;
 	uint64_t bytes_used;
+	size_t dequeued_bytes; /* payload of the last input dequeue response */
 	uint16_t idx;
 
 	void *data;
@@ -1819,6 +1820,10 @@ int iiod_client_dequeue_block(struct iio_block_pdata *block, bool nonblock)
 		 * error, but make sure that we can retry the dequeue. */
 		block->retry_dequeue = true;
 	} else {
+		/* For an input block the response code is the payload length:
+		 * the bytes the server's hardware filled (a server before short
+		 * blocks always sends the whole block). */
+		block->dequeued_bytes = (size_t)ret <= block->size ? (size_t)ret : block->size;
 		block->enqueued = false;
 		ret = 0;
 	}
@@ -1827,6 +1832,16 @@ out_unlock:
 	iio_mutex_unlock(block->lock);
 
 	return ret;
+}
+
+ssize_t iiod_client_block_bytes_used(struct iio_block_pdata *block)
+{
+	struct iiod_client_buffer_pdata *pdata = block->buffer;
+
+	if (iio_buffer_is_output(iio_device_get_buffer(pdata->dev, pdata->idx)))
+		return -ENOSYS;
+
+	return (ssize_t)block->dequeued_bytes;
 }
 
 bool iiod_client_uses_binary_interface(const struct iiod_client *client)

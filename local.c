@@ -1851,6 +1851,15 @@ int local_dequeue_block(struct iio_block_pdata *pdata, bool nonblock)
 	return -ENOSYS;
 }
 
+static ssize_t local_block_bytes_used(struct iio_block_pdata *pdata)
+{
+	/* DMABUF dequeues carry no length: the enqueued size stands. */
+	if (WITH_LOCAL_MMAP_API && !pdata->buf->dmabuf_supported && pdata->buf->mmap_supported)
+		return local_mmap_block_bytes_used(pdata);
+
+	return -ENOSYS;
+}
+
 static struct iio_event_stream_pdata *local_open_events_fd(const struct iio_device *dev)
 {
 	struct iio_event_stream_pdata *pdata;
@@ -1967,6 +1976,7 @@ static const struct iio_backend_ops local_ops = {
 	.free_block = local_free_block,
 	.enqueue_block = local_enqueue_block,
 	.dequeue_block = local_dequeue_block,
+	.block_bytes_used = local_block_bytes_used,
 
 	.open_buffer = local_open_buffer,
 	.close_buffer = local_close_buffer,
