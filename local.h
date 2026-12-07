@@ -57,6 +57,7 @@ void local_free_mmap_block(struct iio_block_pdata *pdata);
 
 int local_enqueue_mmap_block(struct iio_block_pdata *pdata, size_t bytes_used, bool cyclic);
 int local_dequeue_mmap_block(struct iio_block_pdata *pdata, bool nonblock);
+ssize_t local_mmap_block_bytes_used(struct iio_block_pdata *pdata);
 
 struct iio_buffer_impl_pdata *local_alloc_mmap_buffer_impl(void);
 

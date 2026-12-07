@@ -491,6 +491,42 @@ if (WITH_IIOD_EMU
                    TIMEOUT
                    60)
 
+    # Short input blocks (tfcollins/datax_sdk_sdr#39): iio_block_get_bytes_used()
+    # on the emu backend directly and over the binary iiod protocol, with the
+    # emu ending a block at the end of its data file (IIO_EMU_RX_SHORT_EOF) and
+    # without (every block full).
+    add_executable(test_short_block test_short_block.c)
+    target_link_libraries(test_short_block PRIVATE iio)
+    add_dependencies(test_short_block iiod-emu)
+    foreach (mode short full)
+        if (mode STREQUAL "short")
+            set(short_env "IIO_EMU_RX_SHORT_EOF=1")
+        else ()
+            set(short_env "IIO_EMU_RX_SHORT_EOF_UNSET=1")
+        endif ()
+        add_test(NAME daqiri_short_block_emu_${mode}
+                 COMMAND $<TARGET_FILE:test_short_block>
+                         emu:${XMLS}/fmcomms2.xml ${XMLS} ${mode})
+        set_tests_properties(
+            daqiri_short_block_emu_${mode}
+            PROPERTIES LABELS daqiri-emu ENVIRONMENT "${short_env}" TIMEOUT 60)
+        add_test(
+            NAME daqiri_short_block_iiod_${mode}
+            COMMAND
+                ${CMAKE_CURRENT_SOURCE_DIR}/with_emu.sh ${XMLS}/fmcomms2.xml
+                $<TARGET_FILE:test_short_block> ip:127.0.0.1 ${XMLS} ${mode})
+        set_tests_properties(
+            daqiri_short_block_iiod_${mode}
+            PROPERTIES LABELS
+                       daqiri-emu
+                       ENVIRONMENT
+                       "IIOD_EMU=$<TARGET_FILE:iiod-emu>;${short_env}"
+                       RESOURCE_LOCK
+                       iiod-emu-30431
+                       TIMEOUT
+                       60)
+    endforeach ()
+
     # iiod-emu --udp (built on Linux only) as the reference server: its
     # datagrams checked from a plain UDP socket bound where the loopback YAML's
     # engine listens, hence the second lock.

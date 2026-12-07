@@ -48,6 +48,11 @@ struct iio_buffer_impl_pdata {
 	bool mmap_check_done;
 	bool cyclic_buffer_enqueued;
 	unsigned int nb_blocks;
+	/* bytes_used the kernel returned for each block id at its last dequeue
+	 * (a DMA can end an input block early). Written before the block's
+	 * enqueued bit is cleared, so a dequeue that finds the bit clear reads
+	 * its own block's value even when another call dequeued it. */
+	uint32_t mmap_bytes_used[64];
 };
 
 struct iio_block_impl_pdata {
@@ -250,6 +255,8 @@ int local_dequeue_mmap_block(struct iio_block_pdata *pdata, bool nonblock)
 		if (ret < 0)
 			return ret;
 
+		if (block.id < IIO_ARRAY_SIZE(buf->pdata->mmap_bytes_used))
+			buf->pdata->mmap_bytes_used[block.id] = block.bytes_used;
 		atomic_fetch_xor(&buf->pdata->mmap_enqueued_blocks_mask, IIO_BIT(block.id));
 
 		if (block.id == priv->idx)
@@ -257,8 +264,16 @@ int local_dequeue_mmap_block(struct iio_block_pdata *pdata, bool nonblock)
 	}
 
 	priv->enqueued = false;
+	priv->block.bytes_used = buf->pdata->mmap_bytes_used[priv->idx];
 
 	return 0;
+}
+
+ssize_t local_mmap_block_bytes_used(struct iio_block_pdata *pdata)
+{
+	struct iio_block_impl_pdata *priv = iio_block_get_impl(pdata);
+
+	return (ssize_t)priv->block.bytes_used;
 }
 
 struct iio_buffer_impl_pdata *local_alloc_mmap_buffer_impl(void)

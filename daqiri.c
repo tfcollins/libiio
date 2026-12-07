@@ -980,6 +980,15 @@ static int daqiri_dequeue_block(struct iio_block_pdata *block, bool nonblock)
 	return iiod_client_dequeue_block(block->iiod_block, nonblock);
 }
 
+static ssize_t daqiri_block_bytes_used(struct iio_block_pdata *block)
+{
+	/* The UDP stream path reports whole blocks only. */
+	if (block->udp)
+		return -ENOSYS;
+
+	return iiod_client_block_bytes_used(block->iiod_block);
+}
+
 static int daqiri_get_dmabuf_fd(struct iio_block_pdata *block)
 {
 	return -ENOTSUP;
@@ -1025,6 +1034,7 @@ static const struct iio_backend_ops daqiri_ops = {
 	.refresh_format = daqiri_refresh_format,
 
 	.ping = daqiri_ping,
+	.block_bytes_used = daqiri_block_bytes_used,
 };
 
 __api_export_if(WITH_DAQIRI_BACKEND) const struct iio_backend iio_daqiri_backend = {

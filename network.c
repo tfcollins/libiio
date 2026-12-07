@@ -593,6 +593,7 @@ static const struct iio_backend_ops network_ops = {
 	.refresh_format = network_refresh_format,
 
 	.ping = network_ping,
+	.block_bytes_used = iiod_client_block_bytes_used,
 };
 
 __api_export_if(WITH_NETWORK_BACKEND_DYNAMIC) const struct iio_backend iio_ip_backend = {
