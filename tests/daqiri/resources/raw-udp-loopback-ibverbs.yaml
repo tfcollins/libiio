@@ -1,0 +1,72 @@
+# UDP sample mode through the ibverbs engine on a ConnectX NIC, without a
+# cable or a sender: the NIC's own unicast loopback (loopback: "hw"), where
+# every frame sent on the TX queue to the port's own MAC address comes back on
+# the RX queue. For the host qualification with test_udp_raw_engine
+# (qualify_raw_udp.sh, tests/daqiri/README.md), which opens a data=udp buffer
+# on rx queue 0 and sends the frames itself on tx queue 0.
+#
+# TEMPLATE: the PCI address is one that no host has. qualify_raw_udp.sh writes
+# DAQIRI_HW_PCI over it; the NIC must be yours for the run, since the flow
+# below takes every frame to UDP port 25110 that reaches the port.
+#
+# buf_size 9018 is what a frame of an MTU 9000 link takes with one VLAN tag
+# (9000 + 14 + 4): the backend then asks the server for 8956-byte payloads at
+# most, and a server that sends whole 16-byte beats answers 8944 (frames of
+# 9002 bytes). DAQIRI refuses raw flows with buffers above 9100 bytes.
+#
+# Needs 2 MB hugepages (some 700 MB), CAP_NET_RAW, and five cores to itself at
+# full rate: DAQIRI's workers spin on cores 4 and 6, the test's sender, the
+# backend's receive thread (cpu=) and the consumer take one each.
+%YAML 1.2
+---
+daqiri:
+  cfg:
+    version: 1
+    stream_type: "raw"
+    engine: "ibverbs"
+    master_core: 2
+    debug: false
+    log_level: "warn"
+    loopback: "hw"
+
+    memory_regions:
+    - name: "Data_TX"
+      kind: "huge"
+      affinity: 0
+      num_bufs: 8192
+      buf_size: 9100
+    - name: "Data_RX"
+      kind: "huge"
+      affinity: 0
+      num_bufs: 65536
+      buf_size: 9018
+
+    interfaces:
+    - name: "loop"
+      address: "0000:ff:1f.7"
+      tx:
+        queues:
+        - name: "tx_q_0"
+          id: 0
+          batch_size: 256
+          cpu_core: 6
+          memory_regions:
+          - "Data_TX"
+      rx:
+        flow_isolation: true
+        queues:
+        - name: "rx_q_0"
+          id: 0
+          cpu_core: 4
+          batch_size: 256
+          timeout_us: 1000
+          memory_regions:
+          - "Data_RX"
+        flows:
+        - name: "sample_udp"
+          id: 1
+          action:
+            type: queue
+            id: 0
+          match:
+            udp_dst: 25110

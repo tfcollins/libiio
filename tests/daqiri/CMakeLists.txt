@@ -357,6 +357,42 @@ if (WITH_DAQIRI_BACKEND AND WITH_IIOD_EMU)
                 "iiod-emu-30431;daqiri-udp-25101"
                 TIMEOUT
                 60)
+
+        # UDP sample mode through a raw engine, without a NIC: the DPDK
+        # engine's software loopback brings back the Ethernet frames that the
+        # test sends on a TX queue of the engine the backend started. The
+        # mock provider answers the setup. Skipped (exit 77) when DAQIRI has
+        # no dpdk engine or the host too few free 2 MB hugepages, unless
+        # DAQIRI_REQUIRE_RAW_ENGINES=1 makes that a failure. The test links
+        # DAQIRI itself: it shares the engine with the module.
+        add_executable(test_udp_raw_engine test_udp_raw_engine.cpp)
+        target_compile_features(test_udp_raw_engine PRIVATE cxx_std_17)
+        target_link_libraries(
+            test_udp_raw_engine PRIVATE iio daqiri::daqiri CUDA::cudart
+                                        Threads::Threads)
+        add_dependencies(test_udp_raw_engine iio-daqiri iiod-emu)
+
+        set(RAW_ENGINE_LOG ${CMAKE_CURRENT_BINARY_DIR}/daqiri_raw_engine.log)
+        add_test(
+            NAME daqiri_udp_raw_engine
+            COMMAND
+                ${CMAKE_CURRENT_SOURCE_DIR}/with_emu.sh --emu-args
+                --udp-mock-provider ${RAW_ENGINE_LOG} -- ${XMLS}/fmcomms2.xml
+                $<TARGET_FILE:test_udp_raw_engine> --yaml
+                ${CMAKE_CURRENT_SOURCE_DIR}/resources/raw-udp-loopback-dpdk.yaml
+        )
+        set_tests_properties(
+            daqiri_udp_raw_engine
+            PROPERTIES LABELS
+                       daqiri-loopback
+                       ENVIRONMENT
+                       "IIOD_EMU=$<TARGET_FILE:iiod-emu>;IIO_DAQIRI_YAML="
+                       RESOURCE_LOCK
+                       iiod-emu-30431
+                       SKIP_RETURN_CODE
+                       77
+                       TIMEOUT
+                       120)
     endif ()
 
     # Against the plain emulator, which does not advertise UDP sample mode:
