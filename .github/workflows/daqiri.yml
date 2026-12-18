@@ -13,6 +13,8 @@ jobs:
   software:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      HAVE_DATAX_SDK_KEY: ${{ secrets.DATAX_SDK_READ_KEY != '' }}
     container:
       image: ghcr.io/tfcollins/libiio-daqiri-ci:latest
     # daqiri_engine_raw_flows (loopback label) checks the flow rules of an
@@ -64,20 +66,31 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake build-essential pkg-config libxml2-dev libzstd-dev \
             libusb-1.0-0-dev libserialport-dev libavahi-client-dev libaio-dev \
-            flex bison
+            flex bison openssh-client
       - name: Configure and build
         run: |
           cmake -S . -B build -DWITH_TESTS=ON
           cmake --build build -j"$(nproc)"
       - name: Unit tests
         run: ctest --test-dir build -L '^daqiri$' --output-on-failure
+      - name: Check out the support-matrix checker
+        # tfcollinsinc/datax_sdk_sdr is private, so pip cannot clone it anonymously.
+        # DATAX_SDK_READ_KEY is a read-only deploy key on that repository only.
+        if: env.HAVE_DATAX_SDK_KEY == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: tfcollinsinc/datax_sdk_sdr
+          ref: c5e31187d7b36643c144fdc0b53d339fe0c48a2d
+          ssh-key: ${{ secrets.DATAX_SDK_READ_KEY }}
+          path: .datax_sdk_sdr
+          persist-credentials: false
       - name: Check support manifest
         # CI/daqiri/support.json feeds the DataX SDR SDK support matrix (branch-only;
         # not part of the upstream submission). The checker fails closed on claims
         # that exceed their evidence.
+        # Skipped where the key is absent (pull requests from forks get no secrets).
+        if: env.HAVE_DATAX_SDK_KEY == 'true'
         run: |
           python3 -m venv .venv-support
-          .venv-support/bin/pip install -q "git+https://github.com/tfcollins/datax_sdk_sdr@${DATAX_SDK_REV}"
+          .venv-support/bin/pip install -q ./.datax_sdk_sdr
           .venv-support/bin/datax-support check CI/daqiri/support.json --repo-root .
-        env:
-          DATAX_SDK_REV: c5e31187d7b36643c144fdc0b53d339fe0c48a2d
