@@ -55,9 +55,16 @@ Consumers need `libnuma-dev` (the exported `daqiri::daqiri` target links
 time add `<dpdk-prefix>/lib/x86_64-linux-gnu` to `LD_LIBRARY_PATH`.
 
 `build-daqiri.sh` applies `patches/daqiri/*.patch` to the DAQIRI checkout after
-`git checkout -- .`, so reruns are idempotent. The one patch,
-`0001-dpdk-engine-honor-DAQIRI_MLX5_DV_FLOW_EN.patch`, lets the environment pick
-the mlx5 flow steering mode. DAQIRI's DPDK engine otherwise passes
+`git checkout -- .`, so reruns are idempotent. Two patches:
+
+- `0002-dpdk-engine-no-pci-in-sw-loopback.patch` starts the EAL with `--no-pci`
+  when the configuration says `loopback: "sw"`. Without it the DPDK engine
+  gives the EAL no allow list, so the EAL probes every PCI device it has a
+  driver for: on a host with a ConnectX NIC the "NIC-less" loopback opened that
+  NIC (and, with enough privileges, would have taken it as its port 0), whoever
+  was using it.
+- `0001-dpdk-engine-honor-DAQIRI_MLX5_DV_FLOW_EN.patch` lets the environment pick
+  the mlx5 flow steering mode. DAQIRI's DPDK engine otherwise passes
 `dv_flow_en=2` (hardware steering), which needs ConnectX-6 Dx or newer and
 fails on a ConnectX-5. Set `DAQIRI_MLX5_DV_FLOW_EN=1` there to use firmware
 steering; `2` forces hardware steering; any other value is logged at WARN and
@@ -84,6 +91,26 @@ Hardware tests (ctest label `daqiri-hw`, {host-a} only) take the NIC from
 `DAQIRI_HW_PCI` (PCI address, e.g. `0000:65:00.0`) and `DAQIRI_HW_MAC` (peer
 MAC); GitHub-hosted jobs never run them. The tests themselves land after this
 build change.
+
+## CI
+
+The `software` job of `.github/workflows/daqiri.yml` builds this directory's
+`Dockerfile` itself (CUDA runtime, DPDK and DAQIRI with the `dpdk` and
+`ibverbs` engines; the layers are cached) and runs `CI/daqiri/run-tests.sh` in
+it, privileged, with 256 2 MB hugepages: configure, build, and the unit,
+emulator and loopback tests of `tests/daqiri/README.md`, with
+`DAQIRI_REQUIRE_RAW_ENGINES=1`. A test that ctest reports as skipped fails the
+job. The same by hand, from the repository root:
+
+    docker build -f CI/daqiri/Dockerfile -t libiio-daqiri-ci:dev .
+    docker run --rm -v "$PWD:$PWD" -w "$PWD" libiio-daqiri-ci:dev CI/daqiri/run-tests.sh build-ci
+
+(add `--privileged -e DAQIRI_CI_HUGEPAGES=256 -e DAQIRI_REQUIRE_RAW_ENGINES=1`
+on a machine whose hugepage count you may change).
+
+`ghcr.io/tfcollins/libiio-daqiri-ci:latest`, which `daqiri-ci-image.yml`
+publishes from the main branch, is not what this job tests; it predates the
+raw engines (socket engine only).
 
 ## Probe
 

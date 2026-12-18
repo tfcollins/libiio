@@ -1,7 +1,6 @@
 name: DAQIRI backend
 permissions:
   contents: read
-  packages: read
 
 on: [push, pull_request]
 
@@ -12,50 +11,56 @@ concurrency:
 jobs:
   software:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      HAVE_DATAX_SDK_KEY: ${{ secrets.DATAX_SDK_READ_KEY != '' }}
-    container:
-      image: ghcr.io/tfcollins/libiio-daqiri-ci:latest
-    # daqiri_engine_raw_flows (loopback label) checks the flow rules of an
-    # ibverbs YAML, which only a DAQIRI with the raw engines parses. The image
-    # above still has the socket engine only: it predates the "dpdk ibverbs"
-    # build of CI/daqiri/Dockerfile, and daqiri-ci-image.yml rebuilds it only
-    # when CI/daqiri changes on the main branch. Until then ctest reports that
-    # test as skipped. Once the image is rebuilt with the raw engines, enable
-    # this, so that an image without them fails the job instead:
-    # env:
-    #   DAQIRI_REQUIRE_RAW_ENGINES: "1"
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - name: Configure
+      # The image of this revision's CI/daqiri (CUDA runtime, DPDK and DAQIRI
+      # with the dpdk and ibverbs engines), built here and not pulled: a change
+      # of CI/daqiri is tested by the image it describes, in the same pull
+      # request, and nothing depends on who may push to a registry. The layers
+      # are cached; a build from scratch takes some eight minutes.
+      - name: Free disk space
+        # The CUDA devel image of the build stage is some 10 GB unpacked
         run: |
-          cmake -S . -B build \
-            -DWITH_MODULES=ON -DWITH_DAQIRI_BACKEND=ON -DWITH_TESTS=ON \
-            -DWITH_EMU_BACKEND=ON -DWITH_EMU_BACKEND_DYNAMIC=OFF \
-            -DWITH_IIOD_EMU=ON -DWITH_GCOV=OFF \
-            -DCUDAToolkit_ROOT=/usr/local/cuda \
-            -DIIO_MODULES_DIR_OVERRIDE=$GITHUB_WORKSPACE/build/
-      - name: Build
-        run: cmake --build build -j"$(nproc)"
-      - name: Unit tests
-        run: ctest --test-dir build -L '^daqiri$' --output-on-failure
-      # The emulator tests and the loopback tests share 127.0.0.1:30431 and
-      # :25101: one test at a time
-      - name: Emulator tests
-        run: ctest --test-dir build -L daqiri-emu -j1 --output-on-failure
-      - name: Loopback tests
-        run: ctest --test-dir build -L daqiri-loopback -j1 --output-on-failure
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the CI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: CI/daqiri/Dockerfile
+          load: true
+          tags: libiio-daqiri-ci:ci
+          cache-from: type=gha,scope=daqiri-ci
+          cache-to: type=gha,scope=daqiri-ci,mode=max
+      # Configure, build, and the unit, emulator and loopback tests. A test that
+      # would skip for want of a raw engine or of hugepages fails
+      # (DAQIRI_REQUIRE_RAW_ENGINES), and so does the run when ctest reports any
+      # test as skipped. daqiri_udp_raw_engine runs UDP sample mode through the
+      # DPDK engine's software loopback, which needs 2 MB hugepages: reserving
+      # them and mounting hugetlbfs takes a privileged container.
+      - name: Build and test
+        run: |
+          docker run --rm --privileged \
+            -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
+            -e DAQIRI_REQUIRE_RAW_ENGINES=1 -e DAQIRI_CI_HUGEPAGES=256 \
+            libiio-daqiri-ci:ci CI/daqiri/run-tests.sh build
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: daqiri-testing
-          path: build/Testing
+          path: |
+            build/Testing
+            build/ctest-*.log
 
   unit-no-daqiri:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # Secrets cannot be tested in a step's "if"
+      HAVE_DATAX_SDK_KEY: ${{ secrets.DATAX_SDK_READ_KEY != '' }}
     steps:
       - uses: actions/checkout@v7
       # Everything the default configure needs: the USB, DNS-SD, ZSTD and

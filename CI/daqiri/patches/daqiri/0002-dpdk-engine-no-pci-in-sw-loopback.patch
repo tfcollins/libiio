@@ -1,0 +1,15 @@
+diff --git a/src/engines/dpdk/daqiri_dpdk_engine.cpp b/src/engines/dpdk/daqiri_dpdk_engine.cpp
+--- a/src/engines/dpdk/daqiri_dpdk_engine.cpp
++++ b/src/engines/dpdk/daqiri_dpdk_engine.cpp
+@@ -2369,6 +2369,11 @@
+       // the legacy Clock/Rearm scheduler instead.
+       strncpy(_argv[arg++], devargs.c_str(), max_arg_size - 1);
+     }
++  } else {
++    // Software loopback uses no NIC. Without an allow list the EAL would probe
++    // every PCI device it has a driver for, and port 0 could then be a NIC
++    // that another process is using.
++    strncpy(_argv[arg++], "--no-pci", max_arg_size - 1);
+   }
+ 
+   _argv[arg] = nullptr;
