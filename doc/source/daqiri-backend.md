@@ -18,10 +18,11 @@ This is the first phase of the backend.
   `iiod` command sets the stream up. The other path is the stock `iiod` binary
   protocol over TCP. The URI key `data=`, what the server advertises and its
   answer to a probe pick one when a buffer is opened.
-- The DAQIRI **socket engine** (Linux UDP sockets, any NIC) is the tested
-  receiver. Raw queues of the DPDK and ibverbs engines are implemented
-  (Ethernet, IPv4 and UDP checks, the endpoint taken from flow rules) but have
-  not carried UDP sample mode yet. GPU memory (`mem=device`) is a later phase.
+- The DAQIRI **socket engine** (Linux UDP sockets, any NIC) is the receiver
+  qualified with boards. The raw queues of the **DPDK and ibverbs engines**
+  carry UDP sample mode as well, with the same sequence tracking, loss
+  accounting and block delivery: see [Raw engines](#daqiri-raw-engines) for
+  what is tested and what is not. GPU memory (`mem=device`) is a later phase.
 - Receive only.
 
 The backend is a separate module, `libiio-daqiri.so`. `libiio.so` itself gains
@@ -77,6 +78,7 @@ Unknown keys, and values that do not parse, make context creation fail with
 | `lossy` | `0`, `1` | `0` | Lost datagrams in UDP sample mode: `0` fails the block (`-EIO`), `1` zero-fills exactly the lost payloads and goes on (up to 1024 lost datagrams; host overruns are flagged, not filled; see [Block errors and losses](#daqiri-block-errors)). Readable and writable at run time as the `daqiri_lossy` buffer attribute. |
 | `data_port` | port | the management port | TCP port of each buffer's own `iiod` connection, on both data paths. |
 | `poll` | microseconds | `200` | Idle wait of the receive thread when the queue is empty, see below. |
+| `cpu` | CPU number, `0` to `1023` | not pinned | CPU that the receive thread of each UDP buffer runs on (the thread is named `iio-daqiri-rx`). Without it the thread runs wherever the thread that enables the buffer may. An enable fails (`-EINVAL`) when the thread cannot run on that CPU. See [Raw engines](#daqiri-raw-engines) for where to put it. |
 | `rcvbuf` | bytes, `0` to `2147483647` | from the YAML, see [The socket's receive buffer](#daqiri-rcvbuf) | Receive buffer to ask for the socket of a socket engine queue. `0` asks for nothing: the socket keeps the kernel's default. Read back as the `daqiri_rx_socket_buffer` buffer attribute. Parsed as C does (`strtoul()` base 0): `0x` is hex, and a leading `0` makes the rest octal (`rcvbuf=010` is 8 bytes). |
 
 `IIO_DAQIRI_YAML` is the fallback for `yaml`; a `yaml=` in the URI wins.
@@ -157,7 +159,7 @@ from the DAQIRI configuration, so the application sets nothing:
 |---|---|---|
 | Destination address | `udp_dst=` if set, else the address of `local_addr`, else the local IPv4 address of the management connection | `udp_dst=` if set, else the IPv4 address of the kernel's network interface on the NIC (it answers the board's ARP), else the `ipv4_dst` of the queue's flow rule, else the local IPv4 address of the management connection |
 | Destination port | The port of `local_addr` | The `udp_dst` of the first IPv4/UDP flow rule that steers to the queue |
-| Source of the datagrams | The engine connects its socket to `remote_addr`, so the kernel delivers nothing from another source: the source the server answers must be `remote_addr`, or the open or the enable fails with `-EADDRNOTAVAIL` (the error message names both addresses) | Not pinned by the engine: a frame from another source than the one the setup answered counts as foreign and is dropped |
+| Source of the datagrams | The engine connects its socket to `remote_addr`, so the kernel delivers nothing from another source: the source the server answers must be `remote_addr`, or the open or the enable fails with `-EADDRNOTAVAIL` (the error message names both addresses) | Not pinned by the engine: a frame from another source than the one the setup answered, or to another address or port than the setup asked for, counts as foreign (`daqiri_rx_foreign_packets`) and is dropped, as a socket would not have received it |
 | Largest payload | The smallest of the queue's buffer size, `max_payload_size` (if set) and the interface MTU less 28 bytes (IPv4 and UDP), then less the 16-byte datagram header | The same, with the MTU of the NIC's interface, after taking 46 bytes (Ethernet, one VLAN tag, IPv4 and UDP headers) off the buffer size, which holds the whole frame |
 
 The MTU cap keeps every datagram whole on the wire: no IP fragmentation. The
@@ -215,7 +217,8 @@ For each datagram the backend checks the Ethernet, IPv4 and UDP headers when
 the engine hands over raw frames, then the datagram header: another version,
 a datagram shorter than its header, or a payload length or size other than
 the stream's payload size is malformed; another stream ID (or, on raw
-engines, another source) is foreign; both are dropped and counted. The 64-bit
+engines, another source or destination) is foreign; both are dropped and
+counted. The 64-bit
 sequence number then tells exactly how many datagrams were lost, and which
 arrive late (reordered) or twice: those are dropped and counted, a late one
 taking back the loss it was counted as. Whether a datagram arrived before is
@@ -317,6 +320,77 @@ container) `net.core.rmem_*` are read-only: set them on the host. Raw engines
 (DPDK, ibverbs) have no socket and are left alone, as is the TCP data path.
 The size stays with the socket, which lives as long as the engine: a later
 buffer of the same process with `rcvbuf=0` keeps what an earlier one set.
+
+(daqiri-raw-engines)=
+
+### Raw engines
+
+With `engine: "dpdk"` or `engine: "ibverbs"` the queue hands over Ethernet
+frames instead of datagrams. The backend validates each frame down to UDP
+(see [Datagram checks](#daqiri-udp-sample-mode)) and then treats its payload
+exactly as a datagram of the socket engine: one receive core
+(`daqiri-udp-core.c`) serves both, so the sequence tracking, the counters, the
+block states and the errors are the same, whatever the engine.
+
+What the DAQIRI configuration needs:
+
+- One RX queue for the stream and one flow rule that steers to it and matches
+  a UDP destination port: the backend asks the server to send to that port.
+  Nothing but the stream should match the rule; what does is counted as
+  foreign or malformed and dropped.
+- Packet buffers that hold a whole frame: the MTU plus 18 bytes (Ethernet and
+  one VLAN tag), 9018 at an MTU of 9000. DAQIRI refuses raw flows with buffers
+  above 9100 bytes. The backend takes 46 bytes of headers and the 16-byte
+  datagram header off the buffer size when it asks for a payload size.
+- `kind: "huge"` memory regions need 2 MB hugepages, the DPDK engine a mounted
+  hugetlbfs as well. The ibverbs engine needs `CAP_NET_RAW`.
+- On a ConnectX-5 the DPDK engine needs `DAQIRI_MLX5_DV_FLOW_EN=1`
+  (`CI/daqiri/README.md`).
+
+Threads, at tens of Gb/s. Each takes a core of its own, and none of them
+should share a physical core with another busy thread:
+
+| Thread | Placed by |
+|---|---|
+| DAQIRI's worker of the RX queue (polls the NIC, never sleeps) | `cpu_core` of the queue in the YAML |
+| DAQIRI's main thread | `master_core` in the YAML |
+| The buffer's receive thread, `iio-daqiri-rx`: validates the frames and copies the payloads into the blocks | `cpu=` in the URI |
+| The application, which dequeues the blocks | the application |
+
+The receive thread copies every sample once, from the engine's packet buffer
+into the block. At 39.5 Gb/s the NIC writes 4.9 GB/s into the packet buffers,
+the receive thread reads them and writes 4.9 GB/s into the blocks, and the
+application reads those: some 20 GB/s of memory traffic, more than one DDR4
+memory channel carries.
+
+Under such traffic the receive thread works on the buffer nearly all the
+time. It gives way between two datagrams to a thread that enqueues or dequeues
+a block, reads a counter or stops the stream, so that none of these waits for
+a burst to end, let alone for the stream to pause.
+
+Queue enough blocks to cover the application's worst pause (64 blocks of 256
+datagrams are 30 ms at 551,628 datagrams per second); a datagram that finds no
+block is a host overrun (`daqiri_rx_dropped_no_block`), not a loss on the
+link.
+
+At exit the backend shuts a raw engine down itself, after waiting up to two
+seconds for the receive threads to return the bursts they hold: the DPDK
+engine's worker threads otherwise keep the process from exiting. The socket
+engine is left to end with the process, as before.
+
+What is tested (`tests/daqiri/README.md`):
+
+- In CI, without a NIC: the receive core frame by frame with the payloads of
+  an MTU of 9000 (`test_udp_core`), and the whole backend through the DPDK
+  engine's software loopback (`daqiri_udp_raw_engine`).
+- On a host with a ConnectX-5: the ibverbs engine in the NIC's hardware
+  loopback, at the datagram rate of the VCU118 + FMCDAQ3 stream, 551,628
+  datagrams of 8944 bytes per second (39.5 Gb/s of samples), 60 s without a
+  loss (`tests/daqiri/PLATFORM_STATUS.md` has the record and what is still
+  open).
+- Not tested: a board sending UDP sample mode into a raw engine, the DPDK
+  engine on a NIC, and header-data split on a NIC (the backend's handling of
+  split frames is unit tested).
 
 ## TCP data path
 
@@ -440,11 +514,17 @@ advertised.
 - **The engine lives as long as the process.** It is never shut down before
   exit, and the module pins itself in memory, because the DAQIRI engines do
   not support a shutdown/init cycle in one process. Buffers and their threads
-  are still released when you close them.
-- **The socket engine is the tested path.** UDP sample mode has not yet run
-  through the DPDK or raw ibverbs engines (ConnectX), and GPU memory
-  (`mem=device`) comes in a later phase; the socket engine is a functional and
-  loss-accounting tier, not a 100G path.
+  are still released when you close them. A raw engine is shut down when the
+  process exits (see [Raw engines](#daqiri-raw-engines)).
+- **The socket engine is the path qualified with boards.** It is a functional
+  and loss-accounting tier, not a 100G path. The raw engines carry UDP sample
+  mode in loopback only so far: the ibverbs engine at 39.5 Gb/s through a
+  ConnectX-5's hardware loopback, the DPDK engine through its software
+  loopback. No board has streamed into them, and GPU memory (`mem=device`)
+  comes in a later phase.
+- **DAQIRI's DPDK software loopback ends the process when the receiver falls
+  behind** (it calls `exit()` when it runs out of burst metadata). It is a
+  test facility: use it at rates the host sustains.
 - **UDP sample mode is receive only.** There is no UDP transmit and no
   cyclic buffer (`-ENOTSUP`); with `data=auto` output buffers use TCP.
 - **One buffer per `(interface, queue)`**; opening a second one on the same

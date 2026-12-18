@@ -38,6 +38,7 @@ in the `unit-no-daqiri` job of `daqiri.yml`.
 | `test_udp_rcvbuf` | the receive buffer asked for a socket engine queue's socket by default (`dq_udp_rcvbuf_target()`): `num_bufs * buf_size`, at least 4 MiB, at most 64 MiB, also when the product overflows |
 | `test_asm` | the block assembler: boundaries, payloads straddling blocks, zero-fill |
 | `test_l2_parse` | the Ethernet/802.1Q/IPv4/UDP parser of raw queues: the `l2-*.bin` golden vectors and every prefix of a valid frame |
+| `test_udp_core` | the receive core (`daqiri-udp-core.c`), which every engine's queue feeds: each scenario runs on two cores, one given the datagrams as a socket queue gives them, the other the same datagrams inside Ethernet frames as a raw queue (dpdk, ibverbs) does, with the 8944-byte payloads of an MTU of 9000; the blocks, their states and errors and every counter must be the same on both, and what the scenario expects, byte for byte: in order, a gap with `lossy=0` and `lossy=1`, zeros of a gap that fill whole blocks, duplicate and late datagrams, an overrun (no block queued), a resync, a restart with a new stream ID, blocks of 2.5 payloads and of half a payload, a stream failure, a cancel, malformed datagrams. Then what only a raw queue sees: frames from another source or to another destination (foreign), ARP, TCP, fragments, QinQ, IP options and truncated frames (rejected, with the reason), a VLAN tag, Ethernet padding, header-data split at three places, a segment 0 too short |
 | `test_udp_stream_codec` | the setup command's request and response tails and the datagram header (`iiod-udp-stream.h`), network order |
 
 ## Emulator tests (label `daqiri-emu`)
@@ -69,15 +70,16 @@ and `daqiri-udp-25101`; run them one at a time:
 
 | Test | What it covers |
 |---|---|
-| `daqiri_context` | management plane against `ip:`; URI keys (the removed `framing=` ones refused, `rcvbuf=` from 0 to INT_MAX); `daqiri_data_path` over TCP, and `daqiri_rx_socket_buffer` 0 |
+| `daqiri_context` | management plane against `ip:`; URI keys (the removed `framing=` ones refused, `rcvbuf=` from 0 to INT_MAX, `cpu=` from 0 to 1023); `daqiri_data_path` over TCP, and `daqiri_rx_socket_buffer` 0 |
 | `daqiri_buffer_attrs` | the buffer attributes of `daqiri:...,data=tcp` against `ip:`'s: the server's come first, at the server's indices, read the same through both, and `length_align_bytes` written through `daqiri:` is seen through `ip:`; the 25 `daqiri_*` ones follow on every input buffer, found by name and read locally. That order is why `iiod -u daqiri:...` (a proxy) is not supported: its clients sort the names they parse, so a buffer attribute read or written through it reaches the wrong attribute, without an error |
 | `daqiri_block_equivalence` | `daqiri:...,data=tcp` carries the same bytes and context as `ip:`; cancel, `data_port`; `data=auto` without a YAML streams over TCP |
-| `daqiri_lifecycle`, `daqiri_lifecycle_mixed` | `data=udp` against the mock provider: block states, destroy with a buffer open, one YAML per process, one buffer per queue, the `daqiri_*` attributes, refused probes (TCP with `data=auto`, `-ENOTSUP` with `data=udp`), hand-built datagrams (gaps, resyncs, also with no block queued, zero-fill, the restart after a new enable, datagrams that keep coming for 55 ms after DISABLE: the drain lasts 20 ms at least, and what it received is counted and assembled in order, whatever the scheduling (the quiet rule: `test_udp_drain`)); the decision table against an advertising server (`data=udp` without a YAML: `-EINVAL`; `data=auto` without one: TCP, no setup sent); a setup refused at enable: the enable fails with the server's error, no fallback, and the DISABLE that drops the pending probe shows in the mock's log; the close: a cancel stops nothing on the server, the close (`FREE_BLOCK`, `CLOSE_BUFFER` on the management connection) ends the stream, then 50 buffers closed while streaming, each stream stopped and released once (with `IIOD_EMU` pointing at an iiod-emu built with `-fsanitize=address`, this also checks that the server uses nothing it freed). `--mixed`: 16- and 32-bit channels in one buffer |
+| `daqiri_lifecycle`, `daqiri_lifecycle_mixed` | `data=udp` against the mock provider: block states, destroy with a buffer open, one YAML per process, one buffer per queue, the `daqiri_*` attributes, refused probes (TCP with `data=auto`, `-ENOTSUP` with `data=udp`), hand-built datagrams (gaps, resyncs, also with no block queued, zero-fill, the restart after a new enable, datagrams that keep coming for 55 ms after DISABLE: the drain lasts 20 ms at least, and what it received is counted and assembled in order, whatever the scheduling (the quiet rule: `test_udp_drain`)); `cpu=0`: the receive thread (`iio-daqiri-rx`) may run on CPU 0 only and is gone after the disable, and `cpu=1023` fails the enable with `-EINVAL`, twice, the second time because the first dropped its setup; the decision table against an advertising server (`data=udp` without a YAML: `-EINVAL`; `data=auto` without one: TCP, no setup sent); a setup refused at enable: the enable fails with the server's error, no fallback, and the DISABLE that drops the pending probe shows in the mock's log; the close: a cancel stops nothing on the server, the close (`FREE_BLOCK`, `CLOSE_BUFFER` on the management connection) ends the stream, then 50 buffers closed while streaming, each stream stopped and released once (with `IIOD_EMU` pointing at an iiod-emu built with `-fsanitize=address`, this also checks that the server uses nothing it freed). `--mixed`: 16- and 32-bit channels in one buffer |
 | `daqiri_lifecycle_wrong_source` | `iiod-emu --udp` sending from another port than the YAML's `remote_addr`: `-EADDRNOTAVAIL`, with `data=udp` and `data=auto` |
 | `daqiri_lifecycle_enable_fails` | `ENABLE_BUFFER` failing after a successful setup (`resources/socket-udp-loopback-1250.yaml`: 1234-byte payloads, whose stream the mock fails to start): the enable returns the server's error (`-EADDRINUSE`) after a `DISABLE_BUFFER` that drops the setup, without falling back to TCP; the buffer stays disabled (the next enable sets up again) and its close gives the queue back. In a child process: afterwards, with the loopback YAML, a buffer streams |
 | `daqiri_lifecycle_disable_fails_once`, `daqiri_lifecycle_disable_fails_twice` | `DISABLE_BUFFER` answered `-ETIMEDOUT`, as by a board whose sender did not drain (`--udp-mock-fail-disable 1` or `2`). Once: it is sent again 100 ms later, the disable succeeds and the next enable streams. Twice: the backend closes the buffer on the server (`CLOSE_BUFFER`) and returns the error, with no fallback to TCP; the queued blocks fail with it, the counters still read, an enable gets `-EBADF`, the close sends nothing more, and the next buffer streams |
 | `daqiri_engine_udp_endpoint` | the engine shim's view of a YAML, only parsed: `local_addr`/`remote_addr` of the socket engine YAMLs (loopback, ZCU102) |
 | `daqiri_engine_raw_flows` | the same for the flow rules of a raw (ibverbs) YAML, in the right byte order. Skipped (exit 77, ctest "did not run") only when DAQIRI says the ibverbs engine "is not available in this build"; any other parse failure fails it, and so does that one with `DAQIRI_REQUIRE_RAW_ENGINES=1` |
+| `daqiri_udp_raw_engine` | UDP sample mode through a raw engine, without a NIC: `test_udp_raw_engine` opens a `data=udp` buffer on the RX queue of `resources/raw-udp-loopback-dpdk.yaml` (the DPDK engine's software loopback) against the mock provider, and sends the Ethernet frames itself on the TX queue of the same engine, 8944-byte payloads in 9002-byte frames as at an MTU of 9000. Every block is checked against a 16-bit I/Q ramp, every counter against what was sent: in order, a gap (`-EIO`), the same gap with `daqiri_lossy` 1 (exact zero-fill), a duplicate and a late datagram, frames from another source address or port, to another port, with another stream ID (foreign), a wrong version and a short payload (malformed), ARP, TCP, a fragment, QinQ, IP options (rejected, `daqiri_rx_l2_last_reason`), a VLAN tag (accepted), a disable and enable with blocks of 2.5 payloads (sequence numbers from 0 again), 256 datagrams in bursts of 32 into 8 blocks queued over and over; and the process must exit, which takes the backend shutting the engine down (a DPDK engine left running keeps the process from exiting). Needs a DAQIRI with the DPDK engine, some 230 MB of free 2 MB hugepages and three cores; without them it exits 77 (ctest "skipped"), or fails with `DAQIRI_REQUIRE_RAW_ENGINES=1`, as in CI. The same program qualifies a host on a NIC, see [below](#host-qualification-on-a-nic) |
 | `daqiri_udp_split_endpoint` | TCP control at 127.0.0.1, UDP source at 127.0.0.2:25102: 64 datagrams checked byte for byte and against the emulator's packet/counter oracle; needs no NIC or network changes |
 | `daqiri_udp_split_endpoint_wrong_source` | the same YAML rejects a setup naming 127.0.0.1 as its UDP source, even though TCP management is connected there |
 | `daqiri_udp_loopback` | UDP sample mode end to end against `iiod-emu --udp`, one emulator per case with its own flags, each stream ended by `--udp-count`: `clean`, `drop_list`, `drop_list_lossy` (exact zero-fill), `drop_every` (a trailing drop), `reorder`, `duplicate`, `slow_consumer` and `slow_consumer_lossy` (a host overrun, exact by count), `burst_gap` (500 ms disabled, then a new stream); every block identified byte for byte against the sample file, the oracle against the model of the emulator's emission, every counter against both. Then the engine socket's receive buffer, each case in a process (and so on a socket) of its own, against what the kernel grants given `net.core.rmem_max` (read from `/proc`) and whether the process may force a size (tried on a socket of the test's own): `rcvbuf_default` (4 MiB asked for: 8388608 where `rmem_max` allows; the test also reads the engine's socket itself), `rcvbuf_from_yaml` (`resources/socket-udp-loopback-9m.yaml`, 4608 x 2048: 9 MiB asked for), `rcvbuf_zero` (the attribute reads 0, the socket keeps `rmem_default`, nothing logged), `rcvbuf_set` (`rcvbuf=1000000`), `rcvbuf_short` (`rcvbuf=2147483647`, more than the kernel ever grants: a warning naming `net.core.rmem_max` and `rcvbuf=`, no error, the buffer opens), `rcvbuf_shared_port` (`resources/socket-udp-loopback-shared.yaml`: interfaces `a` and `b` on the same `local_addr`; a buffer on `b` sizes neither socket, and its warning names the shared `local_addr`, not `rmem_max`), `burst_small` (the burst below loses datagrams with `rcvbuf=65536`, whatever the host's `rmem_default`) |
@@ -112,6 +114,66 @@ command may read. Set `IIOD_EMU` to the `iiod-emu` binary
 (`build-daqiri/iiod-emu/iiod-emu`). It waits for the emulator's `Listening on
 port` line, and refuses to run when the port is taken (the emulator cannot
 bind it); it needs no `nc`.
+
+## Host qualification on a NIC
+
+`qualify_raw_udp.sh` runs `test_udp_raw_engine` on a real NIC: the ibverbs
+engine on a ConnectX port in hardware loopback
+(`resources/raw-udp-loopback-ibverbs.yaml`), which needs no cable, no board and
+no second host. The test sends UDP sample mode datagrams on the TX queue,
+addressed to the port's own MAC address, at the rate given with `--rate`, in
+bursts of 32 paced against the clock; the NIC returns them on the RX queue, the
+backend receives them as a board's, and the test checks every sample of every
+block against the ramp. It answers one question: does this host, NIC and
+configuration deliver that datagram rate into blocks without a loss.
+
+Compute the rate first. For the VCU118 + FMCDAQ3 stream:
+
+    payload   2 converters x 1233.44 MSPS x 16 bit        = 39.47 Gb/s
+    datagrams 39.47e9 / 8 / 8944 bytes                    = 551,628 /s
+    wire      551,628 x (8944 + 16 + 8 + 20 + 14 + 4 + 20) x 8 = 39.83 Gb/s
+
+Then, with the NIC to yourself (the flow rule takes every frame to UDP port
+25110 that reaches the port; on a shared host set `DAQIRI_HW_LOCK` to the lock
+file its other users take), `CAP_NET_RAW`, 2 MB hugepages and idle cores. The
+port needs no link: the NIC loops the frames back before the cable.
+
+    DAQIRI_HW_PCI=0000:65:00.0 IIOD_EMU=build-daqiri/iiod-emu/iiod-emu \
+    tests/daqiri/qualify_raw_udp.sh build-daqiri/tests/daqiri/test_udp_raw_engine \
+        tests/daqiri/resources/raw-udp-loopback-ibverbs.yaml enp101s0np0 \
+        --rate 551628 --seconds 60 --tx-core 8 --rx-core 10 --app-core 12 --json q.json
+
+Without `--rate` the test runs its functional cases (the ones of
+`daqiri_udp_raw_engine`, less those a NIC's flow rule does not let through).
+With it, it passes when:
+
+- the sender sent every datagram and kept the rate within 0.1 % (how often it
+  waited for a TX buffer and how far it fell behind the clock are reported);
+- `daqiri_rx_packets` equals the datagrams sent, and `daqiri_rx_bytes` their
+  payload bytes;
+- `daqiri_rx_lost_packets`, `_gap_events`, `_dropped_no_block`,
+  `_overrun_events`, `_foreign_packets`, `_malformed`, `_late_packets`,
+  `_duplicate_packets`, `_l2_rejected` and `_zero_filled_bytes` are all 0, and so
+  are `daqiri_blocks_failed` and `daqiri_blocks_with_gaps`;
+- every block was dequeued without an error and holds the ramp, bit-exact,
+  where the previous block left it.
+
+The script prints the NIC counters that changed during the run next to these
+(`ethtool -S`): on a ConnectX in loopback, `rx_vport_unicast_packets` must
+grow by the datagrams sent, and `rx_out_of_buffer` and `rx_discards_phy` must
+not grow. DAQIRI's worker prints its own count when it stops (`cqe_seen`,
+`err`). A stage that counts fewer datagrams than the one before it is where
+they were lost; `daqiri_rx_dropped_no_block` is the application not queueing
+blocks fast enough, a host overrun and not a loss on the NIC. The `consumer:`
+line says where the application's time went: waiting for a block (the stream
+is the limit, as it should be), checking samples, or queuing blocks again,
+which takes no time unless something keeps the buffer's lock.
+
+The cores matter more than anything else: `master_core` and the queues'
+`cpu_core` in the YAML, and `--tx-core` (the test's sender), `--rx-core` (the
+backend's receive thread, `cpu=`) and `--app-core` (the consumer) must be five
+or six idle physical cores. `tests/daqiri/PLATFORM_STATUS.md` records the
+runs made so far.
 
 ## The reference server by hand
 
@@ -172,6 +234,8 @@ mode never swaps. `iio_daqiri_bench --check ramp` uses the same definition.
 | `resources/zu11eg-socket-mtu1500.yaml` | unqualified bring-up template for a separate 10G data link at MTU 1500; replace example addresses and CPU affinity |
 | `resources/vcu118-ad9084-ibverbs-jumbo.yaml` | unqualified raw-ibverbs bring-up template at MTU 9000; deliberately nonexistent PCI address; parser/endpoint tests never initialise this NIC |
 | `resources/raw-sw-loopback-dpdk.yaml` | the DPDK engine's software loopback (no NIC), for `daqiri-probe-raw` (`CI/daqiri/README.md`) |
+| `resources/raw-udp-loopback-dpdk.yaml` | the same loopback with a TX queue, 9018-byte buffers (an MTU of 9000) and a flow on UDP port 4991: `daqiri_udp_raw_engine` |
+| `resources/raw-udp-loopback-ibverbs.yaml` | template (nonexistent PCI address) for the ibverbs engine on a ConnectX NIC in hardware loopback, no cable: the host qualification with `qualify_raw_udp.sh` |
 
 ## Manual gate: a Kuiper board with ASCII-only `iiod`
 

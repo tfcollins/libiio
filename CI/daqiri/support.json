@@ -21,10 +21,12 @@
           "note": "IIOD_OP_UDP_STREAM_SETUP and iiod-emu --udp"
         },
         "daqiri-rx-raw": {
-          "status": "integration-artifacts",
+          "status": "validated",
           "tier": 1,
-          "evidence": "https://github.com/tfcollins/libiio/blob/feature/daqiri-udp/tests/daqiri/README.md",
-          "note": "DPDK and ibverbs raw queues implemented; not yet carrying sample mode; lab-host-only tier"
+          "software_only": true,
+          "workflow": "daqiri.yml",
+          "evidence": "https://github.com/tfcollins/libiio/blob/feature/daqiri-udp/tests/daqiri/PLATFORM_STATUS.md",
+          "note": "UDP sample mode through the raw queues. CI: the receive core frame by frame and the DPDK engine's software loopback. By hand on a lab host: ibverbs on a ConnectX-5 in hardware loopback, 551,628 datagrams/s at MTU 9000 for 60 s without loss. No board has sent into a raw engine; the DPDK engine has not run on a NIC"
         }
       }
     }
