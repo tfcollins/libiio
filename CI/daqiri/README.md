@@ -99,7 +99,7 @@ a NIC"; the runs made are in `tests/daqiri/PLATFORM_STATUS.md`).
 The `software` job of `.github/workflows/daqiri.yml` builds this directory's
 `Dockerfile` itself (CUDA runtime, DPDK and DAQIRI with the `dpdk` and
 `ibverbs` engines; the layers are cached) and runs `CI/daqiri/run-tests.sh` in
-it, privileged, with 256 2 MB hugepages: configure, build, and the unit,
+it, privileged, with 512 2 MB hugepages: configure, build, and the unit,
 emulator and loopback tests of `tests/daqiri/README.md`, with
 `DAQIRI_REQUIRE_RAW_ENGINES=1`. A test that ctest reports as skipped fails the
 job. The same by hand, from the repository root:
@@ -107,7 +107,7 @@ job. The same by hand, from the repository root:
     docker build -f CI/daqiri/Dockerfile -t libiio-daqiri-ci:dev .
     docker run --rm -v "$PWD:$PWD" -w "$PWD" libiio-daqiri-ci:dev CI/daqiri/run-tests.sh build-ci
 
-(add `--privileged -e DAQIRI_CI_HUGEPAGES=256 -e DAQIRI_REQUIRE_RAW_ENGINES=1`
+(add `--privileged -e DAQIRI_CI_HUGEPAGES=512 -e DAQIRI_REQUIRE_RAW_ENGINES=1`
 on a machine whose hugepage count you may change).
 
 `ghcr.io/tfcollins/libiio-daqiri-ci:latest`, which `daqiri-ci-image.yml`
@@ -226,6 +226,6 @@ prefix of `build-daqiri.sh <prefix> "dpdk ibverbs"`) runs the check.
 `daqiri_udp_raw_engine` (label `daqiri-loopback`) carries UDP sample mode
 through the DPDK engine's software loopback, with no NIC
 (`tests/daqiri/resources/raw-udp-loopback-dpdk.yaml`). It needs a DAQIRI with
-the DPDK engine, some 115 free 2 MB hugepages and a mounted hugetlbfs,
+the DPDK engine, some 250 free 2 MB hugepages and a mounted hugetlbfs,
 and skips (exit 77) without them, under the same rule: a failure with
 `DAQIRI_REQUIRE_RAW_ENGINES=1`.

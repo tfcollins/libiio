@@ -11,8 +11,10 @@
 # above 9100 bytes. The flow is never installed (there is no NIC): the backend
 # reads the UDP port to ask for from it.
 #
-# Needs 2 MB hugepages (some 150 MB) and three cores: DAQIRI's workers spin on
-# cores 1 and 2.
+# Needs three cores (DAQIRI's workers spin on cores 1 and 2) and some 250 free
+# 2 MB hugepages: 12288 buffers a region is the least the DPDK engine takes
+# for its 8192-descriptor rings (it raises a smaller region to 24576), and it
+# takes the memory of a region again for the pool of its queue.
 %YAML 1.2
 ---
 daqiri:
@@ -29,12 +31,12 @@ daqiri:
     - name: "Data_TX"
       kind: "huge"
       affinity: 0
-      num_bufs: 2048
+      num_bufs: 12288
       buf_size: 9100
     - name: "Data_RX"
       kind: "huge"
       affinity: 0
-      num_bufs: 2048
+      num_bufs: 12288
       buf_size: 9018
 
     interfaces:

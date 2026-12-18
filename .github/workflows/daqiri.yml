@@ -44,7 +44,7 @@ jobs:
         run: |
           docker run --rm --privileged \
             -v "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" -w "$GITHUB_WORKSPACE" \
-            -e DAQIRI_REQUIRE_RAW_ENGINES=1 -e DAQIRI_CI_HUGEPAGES=256 \
+            -e DAQIRI_REQUIRE_RAW_ENGINES=1 -e DAQIRI_CI_HUGEPAGES=512 \
             libiio-daqiri-ci:ci CI/daqiri/run-tests.sh build
       - name: Upload test logs
         if: failure()

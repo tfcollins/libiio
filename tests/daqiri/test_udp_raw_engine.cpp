@@ -75,6 +75,11 @@ extern "C" {
 
 #define SKIP_EXIT 77
 
+/* DAQIRI's DPDK engine gives a memory region with fewer buffers than its
+ * 8192-descriptor rings need this many instead */
+#define DPDK_FLOOR_BUFS 12288
+#define DPDK_RAISED_BUFS 24576
+
 /* What the mock answers (iiod-emu/udp-mock.c) */
 #define MOCK_STREAM_ID 0x12345678u
 #define MOCK_SRC_IP 0x7f000001u /* 127.0.0.1 */
@@ -585,12 +590,19 @@ int link_init(const options &o, wire &l, daqiri::NetworkConfig &cfg)
 	l.spd = o.payload / 4;
 
 	/* The engine's packet buffers come from 2 MB hugepages, and so do the
-	 * blocks of the qualification run */
-	for (const auto &mr : cfg.mrs_)
-		bytes += (uint64_t)mr.second.num_bufs_ * (mr.second.buf_size_ + 256);
+	 * blocks of the qualification run. The DPDK engine takes a region's
+	 * memory twice, for the region and for the pool of its queue, after
+	 * it has raised a region that is too small for its rings. */
+	for (const auto &mr : cfg.mrs_) {
+		uint64_t n = mr.second.num_bufs_;
+
+		if (!std::strcmp(l.engine, "dpdk"))
+			n = 2 * (n < DPDK_FLOOR_BUFS ? DPDK_RAISED_BUFS : n);
+		bytes += n * (mr.second.buf_size_ + 256);
+	}
 	if (o.rate > 0)
 		bytes += (uint64_t)o.blocks * o.block_datagrams * o.payload;
-	need = (long)(bytes >> 21) + 96;
+	need = (long)(bytes >> 21) + 32;
 	pages = hugepages_free();
 	if (pages < need) {
 		std::printf("%ld free 2 MB hugepages, some %ld needed\n", pages < 0 ? 0 : pages,
