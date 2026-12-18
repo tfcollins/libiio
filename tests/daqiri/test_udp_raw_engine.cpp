@@ -1007,6 +1007,8 @@ void qualification(const options &o, wire &l, rx &r)
 	size_t block_bytes = (size_t)o.block_datagrams * l.payload;
 	uint64_t total, nb_blocks, done = 0, bad_blocks = 0, errors = 0, t_first = 0, t_last = 0;
 	uint64_t expect = 0; /* the sample the next block starts with */
+	/* Where the consumer's time went, and its longest calls */
+	uint64_t t, t_deq = 0, t_check = 0, t_enq = 0, max_deq = 0, max_enq = 0;
 	bool resync = false;
 	std::atomic<bool> stop{ false };
 	double rate_sent, rx_seconds, gbps;
@@ -1043,7 +1045,14 @@ void qualification(const options &o, wire &l, rx &r)
 			std::ref(tx));
 
 	for (i = 0; done < nb_blocks; i = (i + 1) % o.blocks) {
+		t = now_ns();
 		ret = iio_block_dequeue(r.blocks[i], false);
+		t_last = now_ns();
+		if (done) {
+			t_deq += t_last - t;
+			if (t_last - t > max_deq)
+				max_deq = t_last - t;
+		}
 		if (ret == -ETIMEDOUT) {
 			std::printf("  block %" PRIu64 ": no data within the context timeout\n",
 					done);
@@ -1051,7 +1060,6 @@ void qualification(const options &o, wire &l, rx &r)
 			break;
 		}
 
-		t_last = now_ns();
 		if (!done)
 			t_first = t_last;
 
@@ -1081,7 +1089,13 @@ void qualification(const options &o, wire &l, rx &r)
 		}
 		done++;
 
+		t = now_ns();
+		t_check += t - t_last;
 		ret = iio_block_enqueue(r.blocks[i], 0, false);
+		t = now_ns() - t;
+		t_enq += t;
+		if (t > max_enq)
+			max_enq = t;
 		if (ret) {
 			std::printf("  enqueue failed (%d)\n", ret);
 			errors++;
@@ -1097,6 +1111,7 @@ void qualification(const options &o, wire &l, rx &r)
 
 	rate_sent = tx.seconds > 0 ? (double)tx.sent / tx.seconds : 0;
 	rx_seconds = (double)(t_last - t_first) / 1e9;
+	rx_seconds = done > 1 ? rx_seconds : 0;
 	gbps = rx_seconds > 0 ? (double)(done - 1) * block_bytes * 8 / rx_seconds / 1e9 : 0;
 
 	std::printf("sender: %" PRIu64 " datagrams in %.3f s, %.1f /s, %" PRIu64 " bursts, %" PRIu64
@@ -1105,6 +1120,11 @@ void qualification(const options &o, wire &l, rx &r)
 			(double)tx.late_ns / 1e6);
 	std::printf("receiver: %" PRIu64 " blocks, %.3f Gb/s of samples over %.3f s\n", done, gbps,
 			rx_seconds);
+	std::printf("consumer: %.1f %% of its time waiting for a block (at most %.3f ms), %.1f %% "
+		    "checking samples, %.1f %% queuing blocks again (at most %.3f ms)\n",
+			rx_seconds > 0 ? (double)t_deq / rx_seconds / 1e7 : 0, (double)max_deq / 1e6,
+			rx_seconds > 0 ? (double)t_check / rx_seconds / 1e7 : 0,
+			rx_seconds > 0 ? (double)t_enq / rx_seconds / 1e7 : 0, (double)max_enq / 1e6);
 	for (const char *name : counters)
 		std::printf("  %s %lld\n", name, attr_ll(r, name));
 
@@ -1141,11 +1161,16 @@ void qualification(const options &o, wire &l, rx &r)
 					", \"tx_buffer_waits\": %" PRIu64 ", \"max_late_ms\": %.3f},\n"
 					"  \"receiver\": {\"blocks\": %" PRIu64 ", \"block_bytes\": %zu"
 					", \"seconds\": %.6f, \"gbps\": %.6f, \"dequeue_errors\": %" PRIu64
-					", \"bad_blocks\": %" PRIu64 "},\n  \"counters\": {",
+					", \"bad_blocks\": %" PRIu64 "},\n"
+					"  \"consumer_ms\": {\"dequeue\": %.3f, \"check\": %.3f"
+					", \"enqueue\": %.3f, \"max_dequeue\": %.3f"
+					", \"max_enqueue\": %.3f},\n  \"counters\": {",
 					l.engine, l.sw ? "sw" : "hw", l.payload, o.rate, o.seconds,
 					tx.sent, tx.seconds, rate_sent, tx.bursts, tx.stalls,
 					(double)tx.late_ns / 1e6, done, block_bytes, rx_seconds, gbps,
-					errors, bad_blocks);
+					errors, bad_blocks, (double)t_deq / 1e6,
+					(double)t_check / 1e6, (double)t_enq / 1e6,
+					(double)max_deq / 1e6, (double)max_enq / 1e6);
 			for (i = 0; i < sizeof(counters) / sizeof(counters[0]); i++)
 				std::fprintf(f, "%s\n    \"%s\": %lld", i ? "," : "", counters[i],
 						attr_ll(r, counters[i]));
