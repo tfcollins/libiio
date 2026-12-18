@@ -2,8 +2,19 @@ name: DAQIRI CI image
 permissions:
   contents: read
 
+# The image is named after what goes into it: ci-<hash of the files that
+# CI/daqiri/Dockerfile copies>. It is built only when no image of that name
+# exists yet, so a change of CI/daqiri is tested, in the same pull request, by
+# the image it describes ("DAQIRI backend" calls this workflow first), and a
+# consumer that pins the tag gets the same image for ever. :latest follows the
+# main branch only.
 on:
   workflow_dispatch:
+  workflow_call:
+    outputs:
+      image:
+        description: The image of this revision's CI/daqiri, with its tag
+        value: ${{ jobs.image.outputs.image }}
   push:
     branches: [master, main]
     paths:
@@ -13,28 +24,52 @@ on:
 jobs:
   image:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/tfcollins/libiio-daqiri-ci
+    outputs:
+      image: ${{ steps.tag.outputs.image }}
     steps:
       - uses: actions/checkout@v7
       - name: Compute tag
         id: tag
-        run: echo "ref=$(cut -c1-12 CI/daqiri/DAQIRI_REF)" >> "$GITHUB_OUTPUT"
+        # Blob hashes of exactly the files the Dockerfile copies, and its own
+        run: |
+          hash=$(git ls-tree -r HEAD -- CI/daqiri/Dockerfile CI/daqiri/build-dpdk.sh \
+              CI/daqiri/build-daqiri.sh CI/daqiri/DAQIRI_REF CI/daqiri/probe-raw.cpp \
+              CI/daqiri/patches | sha256sum | cut -c1-12)
+          echo "image=$IMAGE:ci-$hash" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE:ci-$hash" >> "$GITHUB_STEP_SUMMARY"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Look for the image
+        id: have
+        run: |
+          if docker manifest inspect "${{ steps.tag.outputs.image }}" > /dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "already published" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Free disk space
+        if: steps.have.outputs.found != 'true'
+        # The CUDA devel image of the build stage is some 10 GB unpacked
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: docker/build-push-action@v6
+        if: steps.have.outputs.found != 'true'
         with:
           context: .
           file: CI/daqiri/Dockerfile
           push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ steps.tag.outputs.ref }}-cuda13.4
-            ${{ env.IMAGE }}:latest
+          tags: ${{ steps.tag.outputs.image }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
+      - name: Move latest
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
+        run: docker buildx imagetools create -t "$IMAGE:latest" "${{ steps.tag.outputs.image }}"

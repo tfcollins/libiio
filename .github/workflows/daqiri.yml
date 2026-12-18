@@ -10,22 +10,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The image of this revision's CI/daqiri: built here when it does not exist
+  # yet, otherwise only looked up
+  image:
+    uses: ./.github/workflows/daqiri-ci-image.yml
+    permissions:
+      contents: read
+      packages: write
+
   software:
+    needs: image
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      HAVE_DATAX_SDK_KEY: ${{ secrets.DATAX_SDK_READ_KEY != '' }}
+      # The image has the DPDK and ibverbs engines: a test that would skip
+      # for want of them, or of hugepages, fails instead
+      DAQIRI_REQUIRE_RAW_ENGINES: "1"
     container:
-      image: ghcr.io/tfcollins/libiio-daqiri-ci:latest
-    # daqiri_engine_raw_flows (loopback label) checks the flow rules of an
-    # ibverbs YAML, which only a DAQIRI with the raw engines parses. The image
-    # above still has the socket engine only: it predates the "dpdk ibverbs"
-    # build of CI/daqiri/Dockerfile, and daqiri-ci-image.yml rebuilds it only
-    # when CI/daqiri changes on the main branch. Until then ctest reports that
-    # test as skipped. Once the image is rebuilt with the raw engines, enable
-    # this, so that an image without them fails the job instead:
-    # env:
-    #   DAQIRI_REQUIRE_RAW_ENGINES: "1"
+      image: ${{ needs.image.outputs.image }}
+      # daqiri_udp_raw_engine runs UDP sample mode through the DPDK engine's
+      # software loopback, which needs 2 MB hugepages: reserving them and
+      # mounting hugetlbfs takes a privileged container
+      options: --privileged
     steps:
       - uses: actions/checkout@v7
       - name: Configure
@@ -39,13 +45,26 @@ jobs:
       - name: Build
         run: cmake --build build -j"$(nproc)"
       - name: Unit tests
-        run: ctest --test-dir build -L '^daqiri$' --output-on-failure
+        run: ctest --test-dir build -L '^daqiri$' --output-on-failure -O "$GITHUB_WORKSPACE/ctest-unit.log"
+      - name: Hugepages
+        run: |
+          echo 256 > /proc/sys/vm/nr_hugepages
+          mkdir -p /dev/hugepages
+          mountpoint -q /dev/hugepages || mount -t hugetlbfs nodev /dev/hugepages
+          grep -i '^hugepages_' /proc/meminfo
+          test "$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages)" -ge 200
       # The emulator tests and the loopback tests share 127.0.0.1:30431 and
       # :25101: one test at a time
       - name: Emulator tests
-        run: ctest --test-dir build -L daqiri-emu -j1 --output-on-failure
+        run: ctest --test-dir build -L daqiri-emu -j1 --output-on-failure -O "$GITHUB_WORKSPACE/ctest-emu.log"
       - name: Loopback tests
-        run: ctest --test-dir build -L daqiri-loopback -j1 --output-on-failure
+        run: ctest --test-dir build -L daqiri-loopback -j1 --output-on-failure -O "$GITHUB_WORKSPACE/ctest-loopback.log"
+      - name: No test was skipped
+        # A skipped test is not a pass: ctest exits 0 for one
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          grep -h 'tests passed' ctest-unit.log ctest-emu.log ctest-loopback.log
+          ! grep -E 'Skipped|Not Run|Disabled' ctest-unit.log ctest-emu.log ctest-loopback.log
       - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v7
