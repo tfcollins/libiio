@@ -48,6 +48,9 @@ struct dq_opts {
 	/* Receive buffer of a socket engine queue's socket, in bytes: -1 sizes
 	 * it from the YAML, 0 leaves the kernel's default */
 	int rcvbuf;
+	/* CPU the receive thread of a UDP buffer runs on; -1: wherever the
+	 * thread that enables the buffer may */
+	int cpu;
 };
 
 /* <list> is the text after the first ',' of the URI, or NULL. Applies the

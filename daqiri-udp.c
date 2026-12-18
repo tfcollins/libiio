@@ -99,6 +99,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -136,6 +137,7 @@ struct dq_udp_buffer {
 	const char *engine_kind;
 	size_t sample_size;
 	struct timespec poll_ts; /* idle wait: poll_us; zero never sleeps */
+	int cpu;		 /* the poller's, -1: not pinned */
 
 	/* Stream control: what every setup asks for; the socket engine's
 	 * remote_addr (0: not checked); a setup succeeded that no ENABLE used;
@@ -323,6 +325,8 @@ static void *dq_udp_poller(void *d)
 	struct dq_burst b;
 	int ret;
 
+	/* For top -H and the like */
+	prctl(PR_SET_NAME, "iio-daqiri-rx", 0UL, 0UL, 0UL);
 	/* The default 50 us timer slack would double a 50 us idle wait */
 	prctl(PR_SET_TIMERSLACK, 1UL, 0UL, 0UL, 0UL);
 
@@ -379,6 +383,7 @@ static struct dq_udp_buffer *dq_udp_new(struct iio_buffer_pdata *buf, size_t sam
 	v->sample_size = sample_size;
 	v->poll_ts.tv_sec = (time_t)(o->poll_us / 1000000);
 	v->poll_ts.tv_nsec = (long)(o->poll_us % 1000000) * 1000L;
+	v->cpu = o->cpu;
 	atomic_init(&v->stop, true);
 	atomic_init(&v->rx_ns, 0ULL);
 
@@ -453,6 +458,36 @@ static void dq_udp_stop(struct dq_udp_buffer *v)
 	}
 }
 
+/* Start the poller, on the CPU of cpu= if one was given: -EINVAL when the
+ * process may not run there */
+static int dq_udp_start_poller(struct dq_udp_buffer *v)
+{
+	pthread_attr_t attr;
+	cpu_set_t set;
+	int ret;
+
+	if (v->cpu < 0)
+		return -pthread_create(&v->thread, NULL, dq_udp_poller, v);
+
+	ret = -pthread_attr_init(&attr);
+	if (ret)
+		return ret;
+
+	CPU_ZERO(&set);
+	CPU_SET(v->cpu, &set);
+	ret = -pthread_attr_setaffinity_np(&attr, sizeof(set), &set);
+	if (!ret)
+		ret = -pthread_create(&v->thread, &attr, dq_udp_poller, v);
+	pthread_attr_destroy(&attr);
+	if (ret)
+		dev_perror(v->buf->dev, ret, "Unable to start the receive thread on CPU %d (cpu=)",
+				v->cpu);
+
+	return ret;
+}
+
+/* A new stream from <resp>: program the tracker, drop what queued up while
+ * disabled, start the poller */
 static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream_resp *resp)
 {
 	struct dq_burst b;
@@ -485,7 +520,7 @@ static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream
 		ret = -ECANCELED;
 	} else {
 		atomic_store(&v->stop, false);
-		ret = -pthread_create(&v->thread, NULL, dq_udp_poller, v);
+		ret = dq_udp_start_poller(v);
 		if (ret)
 			atomic_store(&v->stop, true);
 		else

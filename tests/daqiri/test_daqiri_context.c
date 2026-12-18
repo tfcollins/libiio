@@ -104,6 +104,20 @@ TEST_FUNCTION(rcvbuf_key)
 			"rcvbuf in hex accepted");
 }
 
+/* cpu=: the CPU of a UDP buffer's receive thread, a number that fits a
+ * cpu_set_t; whether the process may run there shows when a buffer is enabled */
+TEST_FUNCTION(cpu_key)
+{
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu=-1"), -EINVAL, "cpu=-1 rejected");
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu=two"), -EINVAL,
+			"cpu=two rejected");
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu="), -EINVAL, "empty cpu rejected");
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu=1024"), -EINVAL,
+			"cpu=1024 rejected");
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu=0"), 0, "cpu=0 accepted");
+	TEST_ASSERT_EQ(create_err("daqiri:127.0.0.1,data=tcp,cpu=1023"), 0, "cpu=1023 accepted");
+}
+
 /* The VITA 49.2 framing and its options are gone */
 TEST_FUNCTION(removed_keys)
 {
@@ -325,6 +339,7 @@ int main(void)
 	RUN_TEST(bad_key);
 	RUN_TEST(bad_data);
 	RUN_TEST(rcvbuf_key);
+	RUN_TEST(cpu_key);
 	RUN_TEST(removed_keys);
 	RUN_TEST(bad_yaml);
 	RUN_TEST(topology);
