@@ -1,6 +1,7 @@
 # DAQIRI raw-engine software loopback (no NIC): one host-hugepage RX region,
 # one RX queue, one UDP flow. Needs hugepages. Used by daqiri-probe-raw.
 # DAQIRI implements loopback "sw" only in its DPDK engine (no NIC needed).
+# DAQIRI refuses raw flows whose buffers are larger than 9100 bytes.
 %YAML 1.2
 ---
 daqiri:
@@ -18,7 +19,7 @@ daqiri:
       kind: "huge"
       affinity: 0
       num_bufs: 4096
-      buf_size: 9216
+      buf_size: 9100
 
     interfaces:
     - name: "loopback_ports"

@@ -1,0 +1,70 @@
+# UDP sample mode through a raw DAQIRI engine without a NIC: the DPDK engine's
+# software loopback (loopback: "sw"), where every burst sent on the TX queue
+# comes back as one burst of the RX queue, Ethernet frames and all. For
+# test_udp_raw_engine (ctest daqiri_udp_raw_engine), which opens a data=udp
+# buffer on rx queue 0 and sends the frames itself on tx queue 0.
+#
+# buf_size 9018 is what a frame of an MTU 9000 link takes with one VLAN tag
+# (9000 + 14 + 4): the backend then asks the server for 8956-byte payloads at
+# most (9018 - 46 - 16), as it does on a NIC at MTU 9000, and a server that
+# sends whole 16-byte beats answers 8944. DAQIRI refuses raw flows with buffers
+# above 9100 bytes. The flow is never installed (there is no NIC): the backend
+# reads the UDP port to ask for from it.
+#
+# Needs three cores (DAQIRI's workers spin on cores 1 and 2) and some 250 free
+# 2 MB hugepages: 12288 buffers a region is the least the DPDK engine takes
+# for its 8192-descriptor rings (it raises a smaller region to 24576), and it
+# takes the memory of a region again for the pool of its queue.
+%YAML 1.2
+---
+daqiri:
+  cfg:
+    version: 1
+    stream_type: "raw"
+    engine: "dpdk"
+    master_core: 0
+    debug: false
+    log_level: "warn"
+    loopback: "sw"
+
+    memory_regions:
+    - name: "Data_TX"
+      kind: "huge"
+      affinity: 0
+      num_bufs: 12288
+      buf_size: 9100
+    - name: "Data_RX"
+      kind: "huge"
+      affinity: 0
+      num_bufs: 12288
+      buf_size: 9018
+
+    interfaces:
+    - name: "loop"
+      address: "loopback"
+      tx:
+        queues:
+        - name: "tx_q_0"
+          id: 0
+          batch_size: 64
+          cpu_core: 2
+          timeout_us: 1000
+          memory_regions:
+          - "Data_TX"
+      rx:
+        queues:
+        - name: "rx_q_0"
+          id: 0
+          cpu_core: 1
+          timeout_us: 1000
+          batch_size: 64
+          memory_regions:
+          - "Data_RX"
+        flows:
+        - name: "sample_udp"
+          id: 0
+          action:
+            type: queue
+            id: 0
+          match:
+            udp_dst: 4991

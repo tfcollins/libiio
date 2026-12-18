@@ -1,5 +1,116 @@
 # UDP platform status
 
+## Raw engines at an MTU of 9000, host qualification, 2026-12-17
+
+UDP sample mode now goes through the DAQIRI raw engines, with the datagrams
+and at the rate of the VCU118 + FMCDAQ3 stream. Qualified on a host, in
+loopback: **no board has sent into a raw engine yet**.
+
+The rate, computed first:
+
+```text
+payload    2 converters x 1233.44 MSPS x 16 bit            = 39.47 Gb/s
+datagrams  39.47e9 / 8 / 8944 bytes of samples             = 551,628 /s
+wire       551,628 x (8944 + 16 + 8 + 20 + 14 + 4 + 20) x 8 = 39.83 Gb/s
+```
+
+8944 bytes is what a server that sends whole 16-byte beats answers to the
+8956 the backend asks for with 9018-byte packet buffers (an MTU of 9000).
+
+### ibverbs engine, ConnectX-5 in hardware loopback: 60 s without a loss
+
+`tests/daqiri/qualify_raw_udp.sh` with
+`resources/raw-udp-loopback-ibverbs.yaml` on {host-a}: Xeon W-2295 (18 cores),
+2 x 32 GB DDR4-2666, Ubuntu 24.04.5, Linux 7.0.0-42, 2048 2 MB hugepages;
+ConnectX-5 (MT27800, firmware 16.32.1010, `mlx5_core`), MTU 9000; DAQIRI
+2026.7.0 at `7c1f5d05` with the two patches of `CI/daqiri/patches/daqiri`,
+built by `CI/daqiri/build-daqiri.sh <prefix> "dpdk ibverbs"`. The backend is
+this branch's `fcc93d53`. The test's sender paces bursts of 32 frames against
+the clock on a TX queue, the NIC returns them on the RX queue (the port had no
+link: the loop is before the cable), and the consumer checks every sample of
+every block against the ramp.
+
+| Stage | Counted by | 60 s at 551,628 /s |
+|---|---|---|
+| Sender | the test | 33,097,472 datagrams in 60.000 s: 551,628.3 /s, the rate asked for within 0.0001 % |
+| NIC | `ethtool -S`: `rx_vport_unicast_packets`, `_bytes` | +33,097,472, +297,943,442,944 (9002 bytes each); no drop or error counter moved |
+| DAQIRI RX worker | `cqe_seen`, `err` at its stop | 33,097,472, 0 |
+| Backend, datagrams | `daqiri_rx_packets`, `daqiri_rx_bytes` | 33,097,472, 296,023,789,568 (8944 each) |
+| Backend, losses | `daqiri_rx_lost_packets`, `_gap_events`, `_dropped_no_block`, `_overrun_events`, `_foreign_packets`, `_malformed`, `_late_packets`, `_duplicate_packets`, `_l2_rejected`, `_zero_filled_bytes`, `daqiri_blocks_failed`, `_with_gaps` | all 0 |
+| Blocks | `daqiri_blocks_completed`, the consumer | 129,287 of 129,287 (2,289,664 bytes each), 39.470 Gb/s of samples over 59.999 s, every sample the ramp's |
+
+The 23 checks of the run passed. The same YAML and build, without `--rate`,
+passed the 90 checks of the functional cases through the NIC (283 frames): a
+clean stream, a gap failing one block, `lossy=1` zero-filling it, duplicate,
+late, foreign and malformed datagrams, and a second enable starting a new
+stream at sequence 0.
+
+Placement in the 60 s run: DAQIRI's main thread, RX worker and TX worker, the
+sender, the receive thread (`cpu=`) and the consumer each on a physical core
+of their own, the six least busy ones when the run started. The host was not
+reserved: no isolated CPUs, CI runners and other jobs kept 2 to 4 of its 36
+CPUs busy. 64 blocks of 256 datagrams were queued; the RX packet pool held
+65,536 buffers (119 ms of the stream), the TX pool 1,024. The consumer waited
+for a block 46.7 % of its time and checked samples 52.9 % of it.
+
+Margin, 10 s each with the same placement rule: 620,000 /s (44.4 Gb/s of
+samples) and 660,000 /s (47.2 Gb/s) passed all 23 checks. At 700,000 /s
+(50.1 Gb/s) the receive thread no longer emptied the packet buffers: the NIC
+counted every frame, DAQIRI's worker 155,200 fewer, and
+`daqiri_rx_lost_packets` reported exactly those.
+
+What it took. The first 60 s runs lost nothing up to the tracker and still
+dropped 7.6 % of the datagrams for want of a queued block
+(`daqiri_rx_dropped_no_block` 2,503,944 in 9,563 overruns). The consumer was
+not slow: a quarter of its time went into `iio_block_enqueue()`, up to 3.7 ms
+a call, waiting for the buffer's lock, which the receive thread held through
+each burst of 256 frames and took again before a sleeping thread could run.
+The receive thread now gives way between two datagrams (`fcc93d53`); an
+enqueue takes 2 µs on average. Copying into the blocks with non-temporal
+stores was tried and dropped: no gain at 620,000 to 700,000 /s, and the
+consumer then spent a tenth to a fifth more time reading its samples.
+
+### DPDK engine, software loopback
+
+`resources/raw-udp-loopback-dpdk.yaml` with 16,384-buffer pools and the same
+rate, blocks and placement rule, no NIC: 60 s at 551,628.3 /s, 33,097,472
+datagrams sent and received, every loss counter 0, 129,287 blocks bit-exact,
+23 checks passed. CI runs the functional cases of this loopback on every
+change (`daqiri_udp_raw_engine`, with `DAQIRI_REQUIRE_RAW_ENGINES=1`).
+DAQIRI's software loopback ends the process when its worker runs out of burst
+metadata, which a busy host provokes: an earlier 60 s run died that way with
+17 CPUs busy.
+
+### Reproduce
+
+```sh
+CI/daqiri/build-dpdk.sh <dpdk-prefix>
+CI/daqiri/build-daqiri.sh <prefix> "dpdk ibverbs" <dpdk-prefix>
+# configure and build as below, with -DCMAKE_PREFIX_PATH=<prefix>
+DAQIRI_HW_PCI=0000:65:00.0 DAQIRI_HW_LOCK=<the NIC's lock file> \
+IIOD_EMU=build-daqiri/iiod-emu/iiod-emu \
+tests/daqiri/qualify_raw_udp.sh build-daqiri/tests/daqiri/test_udp_raw_engine \
+    tests/daqiri/resources/raw-udp-loopback-ibverbs.yaml enp101s0np0 \
+    --rate 551628 --seconds 60 --tx-core <a> --rx-core <b> --app-core <c> --json q.json
+```
+
+with `CAP_NET_RAW`, and `master_core` and the queues' `cpu_core` of the YAML
+on three more idle cores (`tests/daqiri/README.md`, "Host qualification on a
+NIC").
+
+### Still open
+
+- A board sending into a raw engine. The loopback has no PHY, FEC or cable,
+  and its sender is the test, not a framer in fabric; the VCU118 + FMCDAQ3
+  stream itself was not received. Sender and receiver also share one host
+  here, its cores and its memory.
+- The DPDK engine on a NIC (the mlx5 PMD on the ConnectX-5). DAQIRI's DPDK
+  engine has no NIC loopback, so it needs a sender outside the host's one
+  port: a board, or a second port with `vrt49-dpdk-tx`.
+- The port had 802.3x pause on (rx and tx), which DAQIRI warns about; it plays
+  no part in a loopback and should be off for a board that cannot wait.
+- Header-data split on a NIC (unit tested only), control ABI 2, GPU memory.
+
 ## PL-sender hardware qualification, 2026-12-04
 
 Two boards now send version-1 UDP sample mode from FPGA fabric (the

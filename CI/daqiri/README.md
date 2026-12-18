@@ -87,17 +87,19 @@ engine, hence `engine: "dpdk"`):
 
     daqiri-probe-raw tests/daqiri/resources/raw-sw-loopback-dpdk.yaml
 
-Hardware tests (ctest label `daqiri-hw`, {host-a} only) take the NIC from
-`DAQIRI_HW_PCI` (PCI address, e.g. `0000:65:00.0`) and `DAQIRI_HW_MAC` (peer
-MAC); GitHub-hosted jobs never run them. The tests themselves land after this
-build change.
+No ctest label needs a NIC, and GitHub-hosted jobs never touch one. UDP sample
+mode through a raw engine on a real NIC is a host qualification run by hand:
+`tests/daqiri/qualify_raw_udp.sh`, which takes the NIC from `DAQIRI_HW_PCI`
+(PCI address, e.g. `0000:65:00.0`) and a lock file shared with the NIC's other
+users from `DAQIRI_HW_LOCK` (`tests/daqiri/README.md`, "Host qualification on
+a NIC"; the runs made are in `tests/daqiri/PLATFORM_STATUS.md`).
 
 ## CI
 
 The `software` job of `.github/workflows/daqiri.yml` builds this directory's
 `Dockerfile` itself (CUDA runtime, DPDK and DAQIRI with the `dpdk` and
 `ibverbs` engines; the layers are cached) and runs `CI/daqiri/run-tests.sh` in
-it, privileged, with 256 2 MB hugepages: configure, build, and the unit,
+it, privileged, with 512 2 MB hugepages: configure, build, and the unit,
 emulator and loopback tests of `tests/daqiri/README.md`, with
 `DAQIRI_REQUIRE_RAW_ENGINES=1`. A test that ctest reports as skipped fails the
 job. The same by hand, from the repository root:
@@ -105,7 +107,7 @@ job. The same by hand, from the repository root:
     docker build -f CI/daqiri/Dockerfile -t libiio-daqiri-ci:dev .
     docker run --rm -v "$PWD:$PWD" -w "$PWD" libiio-daqiri-ci:dev CI/daqiri/run-tests.sh build-ci
 
-(add `--privileged -e DAQIRI_CI_HUGEPAGES=256 -e DAQIRI_REQUIRE_RAW_ENGINES=1`
+(add `--privileged -e DAQIRI_CI_HUGEPAGES=512 -e DAQIRI_REQUIRE_RAW_ENGINES=1`
 on a machine whose hugepage count you may change).
 
 `ghcr.io/tfcollins/libiio-daqiri-ci:latest`, which `daqiri-ci-image.yml`
@@ -217,10 +219,13 @@ When DAQIRI says, while it parses that YAML, that "Engine 'ibverbs' is not
 available in this build", the test exits 77 and ctest reports it as skipped
 ("The following tests did not run"); any other failure to parse fails it.
 Set `DAQIRI_REQUIRE_RAW_ENGINES=1` where the raw engines must be there: the
-skip is then a failure too. The `software` job of `daqiri.yml` carries that
-setting commented out, because the `ghcr.io/tfcollins/libiio-daqiri-ci:latest`
-it pulls predates the `"dpdk ibverbs"` build of the Dockerfile above and has
-the socket engine only; `daqiri-ci-image.yml` rebuilds it when `CI/daqiri`
-changes on the main branch, after which the setting is to be enabled. A
+skip is then a failure too. The `software` job of `daqiri.yml` sets it. A
 build against a raw-engine DAQIRI (`-DCMAKE_PREFIX_PATH=<prefix>`, the
 prefix of `build-daqiri.sh <prefix> "dpdk ibverbs"`) runs the check.
+
+`daqiri_udp_raw_engine` (label `daqiri-loopback`) carries UDP sample mode
+through the DPDK engine's software loopback, with no NIC
+(`tests/daqiri/resources/raw-udp-loopback-dpdk.yaml`). It needs a DAQIRI with
+the DPDK engine, some 250 free 2 MB hugepages and a mounted hugetlbfs,
+and skips (exit 77) without them, under the same rule: a failure with
+`DAQIRI_REQUIRE_RAW_ENGINES=1`.

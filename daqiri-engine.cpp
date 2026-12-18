@@ -65,6 +65,8 @@ struct dq_rxq {
 	 * exits, dead is set and nothing calls into DAQIRI any more. */
 	std::mutex lock;
 	bool dead = false;
+	/* Bursts polled and not freed yet: their packets are still read */
+	unsigned int bursts = 0;
 };
 
 namespace
@@ -123,15 +125,28 @@ std::mutex g_lock;
 dq_engine *g_engine;
 bool g_exiting;
 
+/* How long the exit waits for the pollers to give their bursts back */
+#define DQ_EXIT_BURSTS_MS 2000
+
+bool is_raw(const daqiri::CommonConfig &c);
+
 /*
  * At exit, DAQIRI's static destructors shut the engine down while pollers
  * of buffers the application never closed may still be running. Registered
  * once daqiri_init() has returned, so that it runs before every destructor
  * DAQIRI registered until then: from here on no queue calls into DAQIRI.
+ *
+ * A raw engine is shut down here as well. The workers of the DPDK engine
+ * only stop in daqiri::shutdown(): its destructor waits for them, forever
+ * when nothing called shutdown(), and the process would never exit. The
+ * shutdown gives the packet buffers back to the system, so the pollers first
+ * get to finish the bursts they hold: they read the packets without the
+ * queue's lock. The socket engine is left to its destructor, as before.
  */
 void dq_engine_atexit()
 {
 	std::lock_guard<std::mutex> lock(g_lock);
+	unsigned int ms, held;
 
 	g_exiting = true;
 	if (!g_engine)
@@ -141,6 +156,26 @@ void dq_engine_atexit()
 		std::lock_guard<std::mutex> qlock(it.second->lock);
 
 		it.second->dead = true;
+	}
+
+	if (!is_raw(g_engine->cfg.common_))
+		return;
+
+	for (ms = 0; ms < DQ_EXIT_BURSTS_MS; ms++) {
+		held = 0;
+		for (auto &it : g_engine->rxqs) {
+			std::lock_guard<std::mutex> qlock(it.second->lock);
+
+			held += it.second->bursts;
+		}
+		if (!held)
+			break;
+		usleep(1000);
+	}
+
+	try {
+		daqiri::shutdown();
+	} catch (...) {
 	}
 }
 
@@ -910,6 +945,7 @@ extern "C" int dq_rxq_poll(struct dq_rxq *q, struct dq_burst *b)
 		b->handle = burst;
 		b->nb_pkts = (unsigned)daqiri::get_num_packets(burst);
 		b->raw = q->raw;
+		q->bursts++;
 		return 0;
 	} catch (...) {
 		return -EIO;
@@ -956,6 +992,7 @@ extern "C" void dq_burst_free(struct dq_burst *b)
 			if (!b->q->dead)
 				daqiri::free_all_packets_and_burst_rx(
 						static_cast<daqiri::BurstParams *>(b->handle));
+			b->q->bursts--;
 		}
 	} catch (...) {
 	}

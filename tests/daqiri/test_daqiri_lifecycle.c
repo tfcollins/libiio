@@ -49,6 +49,7 @@
  */
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <iio/iio.h>
 #include <netinet/in.h>
@@ -1224,6 +1225,105 @@ out:
 	rx_destroy(&rx);
 }
 
+/* The CPUs that the thread called <name> may run on, as /proc lists them
+ * ("3", "0-35"); "" when this process has no such thread */
+static const char *thread_cpus(const char *name)
+{
+	static char cpus[256];
+	char path[300], line[256];
+	struct dirent *e;
+	size_t len;
+	DIR *dir;
+	FILE *f;
+
+	cpus[0] = '\0';
+	dir = opendir("/proc/self/task");
+	if (!dir)
+		return cpus;
+
+	while (!cpus[0] && (e = readdir(dir))) {
+		if (e->d_name[0] == '.')
+			continue;
+
+		snprintf(path, sizeof(path), "/proc/self/task/%s/comm", e->d_name);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		if (!fgets(line, sizeof(line), f))
+			line[0] = '\0';
+		fclose(f);
+		line[strcspn(line, "\n")] = '\0';
+		if (strcmp(line, name))
+			continue;
+
+		snprintf(path, sizeof(path), "/proc/self/task/%s/status", e->d_name);
+		f = fopen(path, "r");
+		if (!f)
+			continue;
+		while (fgets(line, sizeof(line), f)) {
+			if (strncmp(line, "Cpus_allowed_list:", 18))
+				continue;
+			len = strspn(line + 18, " \t");
+			snprintf(cpus, sizeof(cpus), "%s", line + 18 + len);
+			cpus[strcspn(cpus, "\n")] = '\0';
+			break;
+		}
+		fclose(f);
+	}
+	closedir(dir);
+
+	return cpus;
+}
+
+/* cpu=: the receive thread of the buffer runs on that CPU, and an enable
+ * fails when it cannot */
+TEST_FUNCTION(receive_thread_cpu)
+{
+	struct rx rx;
+	int ret;
+
+	ret = rx_init(&rx, ctx_opts(yaml, ",cpu=0"), DEV_NAME, false);
+	CHECK_EQ(ret, 0, "cpu=0 context and mask");
+	if (ret)
+		goto out;
+	ret = rx_open(&rx, 2);
+	CHECK_EQ(ret, 0, "open");
+	if (ret)
+		goto out;
+	CHECK_EQ(enqueue_all(&rx), 0, "enqueue both blocks");
+	CHECK_EQ(iio_buffer_stream_start(rx.stream), 0, "enable");
+	TEST_ASSERT_STR_EQ(thread_cpus("iio-daqiri-rx"), "0",
+			"the receive thread may run on CPU 0 only");
+	CHECK_EQ(iio_buffer_stream_stop(rx.stream), 0, "disable");
+	TEST_ASSERT_STR_EQ(thread_cpus("iio-daqiri-rx"), "", "and is gone after the disable");
+	rx_close(&rx);
+	rx_destroy(&rx);
+
+	if (sysconf(_SC_NPROCESSORS_CONF) > 1023) {
+		printf("  CPU 1023 exists here: the refused enable is not tested\n");
+		return;
+	}
+
+	ret = rx_init(&rx, ctx_opts(yaml, ",cpu=1023"), DEV_NAME, false);
+	CHECK_EQ(ret, 0, "cpu=1023 context and mask");
+	if (ret)
+		goto out;
+	ret = rx_open(&rx, 2);
+	CHECK_EQ(ret, 0, "open: the CPU is not used yet");
+	if (ret)
+		goto out;
+	CHECK_EQ(enqueue_all(&rx), 0, "enqueue both blocks");
+	CHECK_EQ(iio_buffer_stream_start(rx.stream), -EINVAL,
+			"enable fails: this host has no CPU 1023");
+	TEST_ASSERT_STR_EQ(thread_cpus("iio-daqiri-rx"), "", "no receive thread");
+	/* -EBUSY if the first enable had left its setup behind */
+	CHECK_EQ(iio_buffer_stream_start(rx.stream), -EINVAL,
+			"and again: the failed enable dropped its setup");
+	rx_close(&rx);
+out:
+	rx_destroy(&rx);
+}
+
 /* A round trip on the management connection: an attribute of ad9361-phy */
 static bool phy_attr_reads(const struct iio_context *ctx)
 {
@@ -1624,6 +1724,7 @@ int main(int argc, char **argv)
 	RUN_TEST(data_smoke);
 	RUN_TEST(resync_without_block);
 	RUN_TEST(drain_until_idle);
+	RUN_TEST(receive_thread_cpu);
 
 	if (!mock_log || !mock_log[0]) {
 		TEST_ASSERT(false, "DAQIRI_MOCK_LOG names the mock provider's log");

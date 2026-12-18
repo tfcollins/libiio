@@ -12,6 +12,10 @@
  * opened.
  */
 
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1 /* CPU_SETSIZE */
+#endif
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <iio/iio-backend.h>
@@ -21,6 +25,7 @@
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -173,6 +178,12 @@ static int dq_opts_set(struct dq_opts *o, const char *key, const char *val)
 	}
 	if (!strcmp(key, "rcvbuf"))
 		return dq_parse_int(val, &o->rcvbuf);
+	if (!strcmp(key, "cpu")) {
+		ret = dq_parse_ulong(val, CPU_SETSIZE - 1, &num);
+		if (!ret)
+			o->cpu = (int)num;
+		return ret;
+	}
 
 	return -EINVAL;
 }
@@ -191,6 +202,7 @@ int dq_opts_parse(struct dq_opts *o, const char *list, const struct iio_context_
 	 * 64-packet queue at 1G rates */
 	o->poll_us = 200;
 	o->rcvbuf = -1;
+	o->cpu = -1;
 
 	if (env && dq_copy_str(o->yaml, sizeof(o->yaml), env)) {
 		prm_err(p, "daqiri: IIO_DAQIRI_YAML is longer than %zu bytes\n",
