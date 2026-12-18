@@ -117,6 +117,22 @@
 /* Empty polls spun through after traffic before the poller sleeps */
 #define DQ_UDP_SPIN 64
 
+/* Tries at the buffer lock before a thread sleeps on it: longer than the
+ * poller ever keeps it between two datagrams */
+#define DQ_UDP_LOCK_SPIN 4096
+
+/* How long the poller leaves the lock to a thread that asked for it, in
+ * tries: one that spins has it at once */
+#define DQ_UDP_GIVE_SPIN 64
+
+#if defined(__x86_64__) || defined(__i386__)
+#define dq_cpu_relax() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define dq_cpu_relax() __asm__ __volatile__("yield")
+#else
+#define dq_cpu_relax() ((void)0)
+#endif
+
 #define DQ_UDP_PKTS_INIT 64
 
 /* Stale bursts dropped at enable, at most (the sender may never pause) */
@@ -153,9 +169,20 @@ struct dq_udp_buffer {
 	 * open, in bytes; 0: no socket (raw engines) or unknown */
 	int rcvbuf;
 
+	/* Under traffic the poller has the lock nearly all the time, and has it
+	 * again after a burst long before a thread that slept on it runs. The
+	 * other threads take it with dq_udp_lock(), which counts them in
+	 * waiters while they want it: the poller gives way between two
+	 * datagrams while that is not 0 */
 	pthread_mutex_t lock;
-	pthread_cond_t cond; /* a block left QUEUED/FILLING */
-	int wake_fd;	     /* eventfd: wakes the sleeping poller */
+	atomic_uint waiters;
+
+	/* A block left QUEUED/FILLING: settles counts them, under both locks.
+	 * A dequeue waits with wait_lock only, which nobody keeps */
+	pthread_mutex_t wait_lock;
+	pthread_cond_t cond;
+	unsigned long long settles;
+	int wake_fd; /* eventfd: wakes the sleeping poller */
 	pthread_t thread;
 	bool running;	     /* the thread exists; only enable/close touch it */
 	atomic_bool stop;    /* tells the poller to return */
@@ -279,23 +306,74 @@ static void dq_udp_sleep(struct dq_udp_buffer *v)
 	}
 }
 
-/* A block left QUEUED/FILLING: wake those that wait for one */
+/* The buffer lock, for every thread but the poller */
+static void dq_udp_lock(struct dq_udp_buffer *v)
+{
+	unsigned int i;
+
+	atomic_fetch_add(&v->waiters, 1);
+	for (i = 0; i < DQ_UDP_LOCK_SPIN; i++) {
+		if (!pthread_mutex_trylock(&v->lock))
+			goto out_counted;
+		dq_cpu_relax();
+	}
+	pthread_mutex_lock(&v->lock);
+
+out_counted:
+	atomic_fetch_sub(&v->waiters, 1);
+}
+
+/* The buffer lock, for the poller: whoever has it is done in no time, and a
+ * sleep would cost the poller far more than the wait */
+static void dq_udp_poller_lock(struct dq_udp_buffer *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < DQ_UDP_LOCK_SPIN; i++) {
+		if (!pthread_mutex_trylock(&v->lock))
+			return;
+		dq_cpu_relax();
+	}
+	pthread_mutex_lock(&v->lock);
+}
+
+/* The poller, with the lock, lets those that wait for it go first. False when
+ * nobody took it: a waiter that does not run, which must not stall the
+ * poller once more for every datagram */
+static bool dq_udp_give_way(struct dq_udp_buffer *v)
+{
+	unsigned int i;
+
+	pthread_mutex_unlock(&v->lock);
+	for (i = 0; i < DQ_UDP_GIVE_SPIN && atomic_load(&v->waiters); i++)
+		dq_cpu_relax();
+	dq_udp_poller_lock(v);
+
+	return i < DQ_UDP_GIVE_SPIN;
+}
+
+/* A block left QUEUED/FILLING: wake those that wait for one. Called with
+ * the buffer lock */
 static void dq_udp_settled(void *d)
 {
 	struct dq_udp_buffer *v = d;
 
+	pthread_mutex_lock(&v->wait_lock);
+	v->settles++;
 	pthread_cond_broadcast(&v->cond);
+	pthread_mutex_unlock(&v->wait_lock);
 }
 
 static void dq_udp_burst(struct dq_udp_buffer *v, const struct dq_burst *b)
 {
 	struct dq_pkt *pkts;
 	unsigned int i, n;
+	bool give = true;
 
 	if (b->nb_pkts > v->pkts_cap) {
 		pkts = realloc(v->pkts, b->nb_pkts * sizeof(*pkts));
 		if (!pkts) {
-			pthread_mutex_lock(&v->lock);
+			dq_udp_poller_lock(v);
 			if (!v->c.fatal)
 				dq_core_fail(&v->c, -ENOMEM);
 			pthread_mutex_unlock(&v->lock);
@@ -307,8 +385,11 @@ static void dq_udp_burst(struct dq_udp_buffer *v, const struct dq_burst *b)
 
 	n = dq_burst_pkts(b, v->pkts, v->pkts_cap);
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_poller_lock(v);
 	for (i = 0; i < n; i++) {
+		if (give && atomic_load_explicit(&v->waiters, memory_order_relaxed))
+			give = dq_udp_give_way(v);
+
 		if (b->raw)
 			dq_core_frame(&v->c, v->pkts[i].data, v->pkts[i].len, v->pkts[i].payload,
 					v->pkts[i].payload_len);
@@ -348,7 +429,7 @@ static void *dq_udp_poller(void *d)
 
 		idle = 0;
 		if (ret < 0) {
-			pthread_mutex_lock(&v->lock);
+			dq_udp_poller_lock(v);
 			if (!v->c.fatal)
 				dq_core_fail(&v->c, ret);
 			pthread_mutex_unlock(&v->lock);
@@ -410,6 +491,10 @@ static struct dq_udp_buffer *dq_udp_new(struct iio_buffer_pdata *buf, size_t sam
 	if (ret)
 		goto err_close;
 
+	ret = -pthread_mutex_init(&v->wait_lock, NULL);
+	if (ret)
+		goto err_mutex;
+
 	/* Dequeue timeouts are durations: wait on the monotonic clock */
 	ret = -pthread_condattr_init(&attr);
 	if (!ret) {
@@ -419,10 +504,12 @@ static struct dq_udp_buffer *dq_udp_new(struct iio_buffer_pdata *buf, size_t sam
 		pthread_condattr_destroy(&attr);
 	}
 	if (ret)
-		goto err_mutex;
+		goto err_wait_mutex;
 
 	return v;
 
+err_wait_mutex:
+	pthread_mutex_destroy(&v->wait_lock);
 err_mutex:
 	pthread_mutex_destroy(&v->lock);
 err_close:
@@ -439,6 +526,7 @@ err_free:
 static void dq_udp_free(struct dq_udp_buffer *v)
 {
 	pthread_cond_destroy(&v->cond);
+	pthread_mutex_destroy(&v->wait_lock);
 	pthread_mutex_destroy(&v->lock);
 	close(v->wake_fd);
 	free(v->pkts);
@@ -494,7 +582,7 @@ static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream
 	unsigned int i;
 	int ret;
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	if (v->cancelled) {
 		pthread_mutex_unlock(&v->lock);
 		return -ECANCELED;
@@ -515,7 +603,7 @@ static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream
 
 	/* Under the lock: a cancel that came first is seen here, and one that
 	 * comes later sets stop after this, so it is never overwritten */
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	if (v->cancelled) {
 		ret = -ECANCELED;
 	} else {
@@ -536,7 +624,7 @@ static void dq_udp_rx_end(struct dq_udp_buffer *v)
 {
 	dq_udp_stop(v);
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	dq_core_stop(&v->c);
 	pthread_mutex_unlock(&v->lock);
 }
@@ -909,7 +997,7 @@ static int dq_udp_enable(struct dq_udp_buffer *v, size_t nb_samples)
 	if (v->closed)
 		return -EBADF;
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	cancelled = v->cancelled;
 	pthread_mutex_unlock(&v->lock);
 	if (cancelled)
@@ -988,7 +1076,7 @@ static void dq_udp_close_server(struct dq_udp_buffer *v, int err)
 {
 	struct iio_buffer_pdata *buf = v->buf;
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	dq_core_fail(&v->c, err);
 	pthread_mutex_unlock(&v->lock);
 
@@ -1015,7 +1103,7 @@ static int dq_udp_disable(struct dq_udp_buffer *v)
 
 	/* A cancel left nothing to send DISABLE_BUFFER on: the stream ends
 	 * with CLOSE_BUFFER */
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	cancelled = v->cancelled;
 	pthread_mutex_unlock(&v->lock);
 	if (cancelled) {
@@ -1060,7 +1148,7 @@ int dq_udp_enable_buffer(struct iio_buffer_pdata *buf, size_t nb_samples, bool e
 
 static void dq_udp_cancel(struct dq_udp_buffer *v)
 {
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	v->cancelled = true;
 
 	/* Wakes the dequeues that wait, which need the lock to go on */
@@ -1129,7 +1217,7 @@ struct dq_udp_block *dq_udp_block_new(struct dq_udp_buffer *v, size_t size, void
 void dq_udp_block_free(struct dq_udp_buffer *v, struct dq_udp_block *b)
 {
 	/* The poller must not write into it any more */
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	dq_core_remove(&v->c, b);
 	pthread_mutex_unlock(&v->lock);
 
@@ -1141,7 +1229,7 @@ int dq_udp_enqueue(struct dq_udp_buffer *v, struct dq_udp_block *b, size_t bytes
 {
 	int ret = 0;
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 
 	if (b->state != DQ_BLK_FREE) {
 		ret = -EPERM;
@@ -1175,6 +1263,7 @@ static void dq_udp_deadline(struct timespec *ts, int timeout_ms)
  * not wait (IIO_TIMEOUT_NONBLOCK) */
 int dq_udp_dequeue(struct dq_udp_buffer *v, struct dq_udp_block *b, bool nonblock, int timeout_ms)
 {
+	unsigned long long settles;
 	bool timed_out = false;
 	struct timespec ts;
 	int ret;
@@ -1182,7 +1271,7 @@ int dq_udp_dequeue(struct dq_udp_buffer *v, struct dq_udp_block *b, bool nonbloc
 	if (timeout_ms > 0)
 		dq_udp_deadline(&ts, timeout_ms);
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 
 	for (;;) {
 		switch (b->state) {
@@ -1214,10 +1303,22 @@ int dq_udp_dequeue(struct dq_udp_buffer *v, struct dq_udp_block *b, bool nonbloc
 			goto out_unlock;
 		}
 
-		if (timeout_ms < 0)
-			pthread_cond_wait(&v->cond, &v->lock);
-		else
-			timed_out = pthread_cond_timedwait(&v->cond, &v->lock, &ts) == ETIMEDOUT;
+		/* Until a block settles, whichever: not with the buffer lock,
+		 * which the poller would have again before this thread ran */
+		settles = v->settles;
+		pthread_mutex_unlock(&v->lock);
+
+		pthread_mutex_lock(&v->wait_lock);
+		while (v->settles == settles && !timed_out) {
+			if (timeout_ms < 0)
+				pthread_cond_wait(&v->cond, &v->wait_lock);
+			else
+				timed_out = pthread_cond_timedwait(&v->cond, &v->wait_lock, &ts) ==
+					    ETIMEDOUT;
+		}
+		pthread_mutex_unlock(&v->wait_lock);
+
+		dq_udp_lock(v);
 	}
 
 out_unlock:
@@ -1292,7 +1393,7 @@ ssize_t dq_udp_read_attr(struct dq_udp_buffer *v, const char *name, char *dst, s
 	if (idx < 0)
 		return idx;
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	c = v->c.rx.c;
 	zero_filled = v->c.as.zero_filled;
 	dropped = v->c.dropped_no_block;
@@ -1401,7 +1502,7 @@ int dq_udp_write_attr(struct dq_udp_buffer *v, const char *name, const char *src
 		return -EINVAL;
 	lossy = src[0] == '1';
 
-	pthread_mutex_lock(&v->lock);
+	dq_udp_lock(v);
 	v->c.as.lossy = lossy;
 	pthread_mutex_unlock(&v->lock);
 
