@@ -34,15 +34,19 @@
  *    answer comes, until the queue has delivered nothing for
  *    DQ_UDP_DRAIN_IDLE_MS (DQ_UDP_DRAIN_MAX_MS at most), then stops.
  *
- * Receive path: one poller thread per open buffer drains the queue, runs
- * every datagram through the tracker (daqiri-udp-stream.h) and assembles the
+ * Receive path: one poller thread per open buffer drains the queue and hands
+ * every packet to the stream's receive core (daqiri-udp-core.h), which runs
+ * each datagram through the tracker (daqiri-udp-stream.h) and assembles the
  * payloads into the blocks the application queued, in order, unchanged: the
  * payload is the device's own sample layout, as iiod would send it over TCP.
+ * The core is the same for every engine: socket queues give it datagrams, raw
+ * queues frames.
  *
  * Raw queues (dpdk, ibverbs) hand over Ethernet frames: each is validated
  * down to UDP first (daqiri-l2.h); a rejected frame is counted (l2_rejected,
  * with the reason of the last one) and never parsed. A frame from another
- * source than the one the setup answered is foreign. With header-data split,
+ * source than the one the setup answered, or to another address or port than
+ * the setup asked for, is foreign. With header-data split,
  * segment 0 must hold the Ethernet/IPv4/UDP headers and the datagram header,
  * segment 1 the rest of the payload; a frame cut anywhere else is malformed.
  *
@@ -94,6 +98,7 @@
 #include <limits.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,48 +109,23 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "daqiri-l2.h"
 #include "daqiri-private.h"
-#include "daqiri-udp-stream.h"
+#include "daqiri-udp-core.h"
 #include "iiod-udp-stream.h"
 
 /* Empty polls spun through after traffic before the poller sleeps */
 #define DQ_UDP_SPIN 64
-
-/* Bytes the assembler can carry over to the next block: one UDP payload */
-#define DQ_UDP_CARRY_CAP 65536
 
 #define DQ_UDP_PKTS_INIT 64
 
 /* Stale bursts dropped at enable, at most (the sender may never pause) */
 #define DQ_UDP_DRAIN_MAX 1024
 
-/* Ethernet, one VLAN tag, IPv4 and UDP headers: segment 0 of a split frame
- * shorter than this cannot hold them, and a raw queue's buffer gives this
- * much of a frame to the headers when the setup asks for a payload size */
-#define DQ_UDP_L2_HDR_MAX 46
-
 /* IPv4 and UDP headers: what the IP MTU does not leave to the datagram */
 #define DQ_UDP_IP_UDP_HDR 28
 
 /* A DISABLE_BUFFER that failed is tried once more, this much later */
 #define DQ_UDP_DISABLE_RETRY_MS 100
-
-struct dq_udp_block {
-	struct dq_udp_block *next;
-	void *data;
-	size_t size;
-	size_t mapped; /* from dq_mem_alloc(), for dq_mem_free() */
-	enum {
-		DQ_BLK_FREE,
-		DQ_BLK_QUEUED,
-		DQ_BLK_FILLING,
-		DQ_BLK_DONE,
-		DQ_BLK_ERROR,
-		DQ_BLK_CANCELLED,
-	} state;
-	int err;
-};
 
 struct dq_udp_buffer {
 	struct iio_buffer_pdata *buf; /* its iiod connection, device and options */
@@ -180,32 +160,13 @@ struct dq_udp_buffer {
 	atomic_ullong rx_ns; /* when the queue last delivered a burst, monotonic */
 
 	bool cancelled;
-	int fatal; /* stream failure; every block fails with it */
 
-	struct dq_udp_block *head, *tail; /* QUEUED, in order */
-	struct dq_udp_block *cur;	  /* FILLING */
-	bool cur_gap;			  /* cur follows an unsized loss */
-	bool delivered;			  /* the last datagram went into a block */
-	bool overrun_pending;		  /* dropped datagrams the next block must report */
-	bool resync_pending;		  /* a resync found no block: the next one fails */
-
-	struct dq_udp_rx rx;
-	struct dq_asm as;
-
-	uint64_t dropped_no_block, overrun_events;
-	uint64_t blocks_completed, blocks_failed, blocks_with_gaps;
-	int last_error;
-
-	/* Raw queues: where the stream comes from, from the setup */
-	uint32_t src_ip;
-	uint16_t src_port;
-	uint64_t l2_rejected, vlan_packets, hds_packets;
-	enum dq_l2_status l2_last; /* reason of the last rejection */
+	/* The stream: tracker, assembler, block FIFO and counters */
+	struct dq_udp_core c;
 
 	/* Poller only */
 	struct dq_pkt *pkts;
 	unsigned int pkts_cap;
-	uint8_t *split; /* DQ_UDP_CARRY_CAP: a split payload made contiguous */
 };
 
 enum dq_attr {
@@ -316,267 +277,12 @@ static void dq_udp_sleep(struct dq_udp_buffer *v)
 	}
 }
 
-/* Finish the current block: DONE, or ERROR(err) */
-static void dq_udp_complete(struct dq_udp_buffer *v, int err)
+/* A block left QUEUED/FILLING: wake those that wait for one */
+static void dq_udp_settled(void *d)
 {
-	struct dq_udp_block *b = v->cur;
+	struct dq_udp_buffer *v = d;
 
-	if (v->cur_gap || v->as.had_gap)
-		v->blocks_with_gaps++;
-
-	if (err) {
-		b->state = DQ_BLK_ERROR;
-		b->err = err;
-		v->blocks_failed++;
-		v->last_error = err;
-	} else {
-		b->state = DQ_BLK_DONE;
-		v->blocks_completed++;
-	}
-
-	v->cur = NULL;
 	pthread_cond_broadcast(&v->cond);
-}
-
-/* Make the next queued block current. Blocks that the carry or pending
- * zeros fill on their own complete here. False when none is queued. */
-static bool dq_udp_next(struct dq_udp_buffer *v)
-{
-	struct dq_udp_block *b;
-
-	while ((b = v->head)) {
-		v->head = b->next;
-		if (!v->head)
-			v->tail = NULL;
-		b->next = NULL;
-
-		b->state = DQ_BLK_FILLING;
-		v->cur = b;
-		v->cur_gap = false;
-		dq_asm_attach(&v->as, b->data, b->size);
-		if (!dq_asm_done(&v->as))
-			return true;
-
-		dq_udp_complete(v, 0);
-	}
-
-	return false;
-}
-
-/* Fail the current and the queued blocks, and those enqueued later */
-static void dq_udp_fail_stream(struct dq_udp_buffer *v, int err)
-{
-	struct dq_udp_block *b;
-
-	v->fatal = err;
-	if (v->cur)
-		dq_udp_complete(v, err);
-
-	while ((b = v->head)) {
-		v->head = b->next;
-		b->next = NULL;
-		b->state = DQ_BLK_ERROR;
-		b->err = err;
-		v->blocks_failed++;
-	}
-	v->tail = NULL;
-	v->last_error = err;
-
-	dq_asm_reset(&v->as);
-	pthread_cond_broadcast(&v->cond);
-}
-
-/* No block for a datagram: drop it. The first drop after a delivered one
- * starts an overrun, which the next block reports. */
-static void dq_udp_drop(struct dq_udp_buffer *v)
-{
-	v->dropped_no_block++;
-	if (v->delivered) {
-		v->overrun_events++;
-		v->overrun_pending = true;
-		v->delivered = false;
-	}
-
-	/* The next block starts with the next datagram */
-	dq_asm_reset(&v->as);
-}
-
-/* Assemble one payload that follows <gap> lost datagrams */
-static void dq_udp_deliver(
-		struct dq_udp_buffer *v, const uint8_t *payload, size_t len, uint32_t gap)
-{
-	bool done, flag = false;
-	int ret;
-
-	for (;;) {
-		if (!v->cur && !dq_udp_next(v)) {
-			dq_udp_drop(v);
-			return;
-		}
-
-		if (v->resync_pending) {
-			/* A gap too large to fill came while no block was
-			 * queued: this block fails for it whatever lossy says,
-			 * and reports the overrun of those drops as well. The
-			 * datagram starts the next one. */
-			v->resync_pending = false;
-			v->overrun_pending = false;
-			v->cur_gap = true;
-			dq_udp_complete(v, -EIO);
-			dq_asm_reset(&v->as);
-			gap = 0;
-			continue;
-		}
-
-		if (v->overrun_pending) {
-			/* Datagrams were dropped since the last delivered one:
-			 * a gap of unknown size. Fail the block like a sized
-			 * gap, or with lossy=1 flag it: there is nothing to
-			 * fill. */
-			v->overrun_pending = false;
-			if (v->as.lossy)
-				flag = true;
-			else if (!gap)
-				gap = 1;
-		}
-
-		if (flag)
-			v->cur_gap = true;
-
-		ret = dq_asm_push(&v->as, payload, len, gap, &done);
-		if (ret >= 0) {
-			v->delivered = true;
-			if (done)
-				dq_udp_complete(v, 0);
-			return;
-		}
-
-		if (ret == -ENOSPC) {
-			/* Not expected: a full block never stays current */
-			dq_udp_complete(v, 0);
-			continue;
-		}
-
-		dq_udp_complete(v, ret);
-		if (ret != -EIO) {
-			/* -ENOBUFS: a payload larger than block plus carry */
-			dq_asm_reset(&v->as);
-			return;
-		}
-
-		/* Gap with lossy=0: this datagram starts the next block */
-		gap = 0;
-	}
-}
-
-/*
- * One datagram into the stream of v, which the caller locks (the poller).
- * The first hdr_len bytes are at hdr; with header-data split payload_len
- * more follow at payload, otherwise payload_len is 0.
- */
-static void dq_udp_packet_segs(struct dq_udp_buffer *v, const uint8_t *hdr, uint32_t hdr_len,
-		const uint8_t *payload, uint32_t payload_len)
-{
-	struct dq_udp_data out;
-	const uint8_t *data;
-	size_t head;
-	int ret;
-
-	ret = dq_udp_rx_header(&v->rx, hdr, hdr_len, (size_t)hdr_len + payload_len, &out);
-	if (ret == DQ_UDP_SKIP || v->fatal)
-		return;
-
-	if (out.resync) {
-		/* Too large to fill: resync on this datagram. A block fails as
-		 * with lossy=0: the current one, or with none current (the gap
-		 * fell on a block boundary) the next one, attached empty after
-		 * dropping what the assembler owed, or with none queued either
-		 * the first one a later datagram finds (resync_pending). */
-		if (!v->cur) {
-			dq_asm_reset(&v->as);
-			dq_udp_next(v);
-		}
-		if (v->cur) {
-			v->cur_gap = true;
-			dq_udp_complete(v, -EIO);
-			/* That block reports a pending overrun as well */
-			v->overrun_pending = false;
-		} else {
-			v->resync_pending = true;
-		}
-		dq_asm_reset(&v->as);
-		out.gap = 0;
-	}
-
-	data = out.payload;
-	if (payload_len) {
-		/* The payload bytes in hdr, then those in the second segment,
-		 * pushed as one payload: the assembler sizes a lossy zero-fill
-		 * from the length pushed. */
-		head = hdr_len - IIOD_UDP_STREAM_HDR_LEN;
-		if (!head) {
-			data = payload;
-		} else {
-			if (!v->split) {
-				v->split = malloc(DQ_UDP_CARRY_CAP);
-				if (!v->split) {
-					dq_udp_fail_stream(v, -ENOMEM);
-					return;
-				}
-			}
-			memcpy(v->split, out.payload, head);
-			memcpy(v->split + head, payload, out.len - head);
-			data = v->split;
-		}
-	}
-
-	/* A gap this large was a resync above: it fits */
-	dq_udp_deliver(v, data, out.len, (uint32_t)out.gap);
-}
-
-/* One frame of a raw queue: Ethernet, at most one VLAN tag, IPv4, UDP and
- * the datagram, segment 0 then, with header-data split, segment 1 */
-static void dq_udp_raw_packet(struct dq_udp_buffer *v, const struct dq_pkt *pkt)
-{
-	uint32_t frame_len = pkt->len, hdr_len;
-	enum dq_l2_status st;
-	struct dq_l2_info l2;
-
-	if (pkt->payload_len) {
-		/* The headers are all in segment 0, the lengths they give
-		 * cover both segments. The parser reads no further than the
-		 * headers, which a segment 0 this long holds. */
-		if (pkt->len < DQ_UDP_L2_HDR_MAX) {
-			v->rx.c.malformed++;
-			return;
-		}
-		frame_len += pkt->payload_len;
-	}
-
-	st = dq_l2_parse(pkt->data, frame_len, &l2);
-	if (st != DQ_L2_OK) {
-		v->l2_rejected++;
-		v->l2_last = st;
-		return;
-	}
-	if (l2.vlan_id)
-		v->vlan_packets++;
-	if (pkt->payload_len)
-		v->hds_packets++;
-
-	/* Not from where the setup said the stream comes from */
-	if ((v->src_ip && l2.ip_src != v->src_ip) || (v->src_port && l2.udp_src != v->src_port)) {
-		v->rx.c.foreign++;
-		return;
-	}
-
-	/* l2.payload_len is the UDP payload: no Ethernet padding, and with
-	 * header-data split it spans both segments */
-	hdr_len = pkt->len - l2.payload_off;
-	if (hdr_len > l2.payload_len)
-		hdr_len = l2.payload_len;
-	dq_udp_packet_segs(v, pkt->data + l2.payload_off, hdr_len, pkt->payload,
-			l2.payload_len - hdr_len);
 }
 
 static void dq_udp_burst(struct dq_udp_buffer *v, const struct dq_burst *b)
@@ -588,8 +294,8 @@ static void dq_udp_burst(struct dq_udp_buffer *v, const struct dq_burst *b)
 		pkts = realloc(v->pkts, b->nb_pkts * sizeof(*pkts));
 		if (!pkts) {
 			pthread_mutex_lock(&v->lock);
-			if (!v->fatal)
-				dq_udp_fail_stream(v, -ENOMEM);
+			if (!v->c.fatal)
+				dq_core_fail(&v->c, -ENOMEM);
 			pthread_mutex_unlock(&v->lock);
 			return;
 		}
@@ -602,9 +308,10 @@ static void dq_udp_burst(struct dq_udp_buffer *v, const struct dq_burst *b)
 	pthread_mutex_lock(&v->lock);
 	for (i = 0; i < n; i++) {
 		if (b->raw)
-			dq_udp_raw_packet(v, &v->pkts[i]);
+			dq_core_frame(&v->c, v->pkts[i].data, v->pkts[i].len, v->pkts[i].payload,
+					v->pkts[i].payload_len);
 		else
-			dq_udp_packet_segs(v, v->pkts[i].data, v->pkts[i].len, NULL, 0);
+			dq_core_datagram(&v->c, v->pkts[i].data, v->pkts[i].len, NULL, 0);
 	}
 	pthread_mutex_unlock(&v->lock);
 }
@@ -638,8 +345,8 @@ static void *dq_udp_poller(void *d)
 		idle = 0;
 		if (ret < 0) {
 			pthread_mutex_lock(&v->lock);
-			if (!v->fatal)
-				dq_udp_fail_stream(v, ret);
+			if (!v->c.fatal)
+				dq_core_fail(&v->c, ret);
 			pthread_mutex_unlock(&v->lock);
 			dq_udp_sleep(v);
 			continue;
@@ -674,12 +381,12 @@ static struct dq_udp_buffer *dq_udp_new(struct iio_buffer_pdata *buf, size_t sam
 	v->poll_ts.tv_nsec = (long)(o->poll_us % 1000000) * 1000L;
 	atomic_init(&v->stop, true);
 	atomic_init(&v->rx_ns, 0ULL);
-	dq_udp_rx_init(&v->rx);
 
-	/* The device's own sample layout: copied as it comes, never swapped */
-	ret = dq_asm_init(&v->as, DQ_SWAP_NONE, o->lossy, DQ_UDP_CARRY_CAP);
+	ret = dq_core_init(&v->c, o->lossy);
 	if (ret)
 		goto err_free;
+	v->c.settled = dq_udp_settled;
+	v->c.arg = v;
 
 	v->pkts = calloc(DQ_UDP_PKTS_INIT, sizeof(*v->pkts));
 	if (!v->pkts) {
@@ -718,7 +425,7 @@ err_close:
 err_pkts:
 	free(v->pkts);
 err_asm:
-	dq_asm_fini(&v->as);
+	dq_core_fini(&v->c);
 err_free:
 	free(v);
 	return iio_ptr(ret);
@@ -729,9 +436,8 @@ static void dq_udp_free(struct dq_udp_buffer *v)
 	pthread_cond_destroy(&v->cond);
 	pthread_mutex_destroy(&v->lock);
 	close(v->wake_fd);
-	free(v->split);
 	free(v->pkts);
-	dq_asm_fini(&v->as);
+	dq_core_fini(&v->c);
 	free(v);
 }
 
@@ -747,8 +453,6 @@ static void dq_udp_stop(struct dq_udp_buffer *v)
 	}
 }
 
-/* A new stream from <resp>: program the tracker, drop what queued up while
- * disabled, start the poller */
 static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream_resp *resp)
 {
 	struct dq_burst b;
@@ -763,17 +467,11 @@ static int dq_udp_rx_begin(struct dq_udp_buffer *v, const struct iiod_udp_stream
 
 	/* The tracker expects sequence 0 of the new stream ID (counters
 	 * kept) and the assembler forgets the old position */
-	dq_udp_rx_start(&v->rx, resp->stream_id, resp->payload_bytes);
-	dq_asm_reset(&v->as);
-	v->delivered = false;
-	v->overrun_pending = false;
-	v->resync_pending = false;
-	v->fatal = 0;
-	/* The socket engine filters on the source itself (remote_addr) */
-	if (v->raw) {
-		v->src_ip = resp->src_ip;
-		v->src_port = resp->src_port;
-	}
+	dq_core_start(&v->c, resp->stream_id, resp->payload_bytes);
+	/* The socket engine filters on the source itself (remote_addr), and
+	 * its socket on the destination */
+	if (v->raw)
+		dq_core_filter(&v->c, resp->src_ip, resp->src_port, v->req.dst_ip, v->req.dst_port);
 	pthread_mutex_unlock(&v->lock);
 
 	/* Whatever queued up while disabled is stale */
@@ -804,15 +502,7 @@ static void dq_udp_rx_end(struct dq_udp_buffer *v)
 	dq_udp_stop(v);
 
 	pthread_mutex_lock(&v->lock);
-	if (v->cur) {
-		v->cur->state = DQ_BLK_QUEUED;
-		v->cur->next = v->head;
-		v->head = v->cur;
-		if (!v->tail)
-			v->tail = v->cur;
-		v->cur = NULL;
-	}
-	v->fatal = 0;
+	dq_core_stop(&v->c);
 	pthread_mutex_unlock(&v->lock);
 }
 
@@ -1264,7 +954,7 @@ static void dq_udp_close_server(struct dq_udp_buffer *v, int err)
 	struct iio_buffer_pdata *buf = v->buf;
 
 	pthread_mutex_lock(&v->lock);
-	dq_udp_fail_stream(v, err);
+	dq_core_fail(&v->c, err);
 	pthread_mutex_unlock(&v->lock);
 
 	/* FREE_BLOCK needs the buffer that CLOSE_BUFFER frees */
@@ -1335,29 +1025,13 @@ int dq_udp_enable_buffer(struct iio_buffer_pdata *buf, size_t nb_samples, bool e
 
 static void dq_udp_cancel(struct dq_udp_buffer *v)
 {
-	struct dq_udp_block *b;
-
 	pthread_mutex_lock(&v->lock);
 	v->cancelled = true;
 
-	if (v->cur) {
-		v->cur->state = DQ_BLK_CANCELLED;
-		v->cur = NULL;
-	}
-	while ((b = v->head)) {
-		v->head = b->next;
-		b->next = NULL;
-		b->state = DQ_BLK_CANCELLED;
-	}
-	v->tail = NULL;
-	dq_asm_reset(&v->as);
-	v->delivered = false;
-	v->overrun_pending = false;
-	v->resync_pending = false;
+	/* Wakes the dequeues that wait, which need the lock to go on */
+	dq_core_cancel(&v->c);
 	/* Under the lock, so that a concurrent enable cannot clear it */
 	atomic_store(&v->stop, true);
-
-	pthread_cond_broadcast(&v->cond);
 	pthread_mutex_unlock(&v->lock);
 
 	dq_udp_wake(v);
@@ -1419,23 +1093,9 @@ struct dq_udp_block *dq_udp_block_new(struct dq_udp_buffer *v, size_t size, void
 
 void dq_udp_block_free(struct dq_udp_buffer *v, struct dq_udp_block *b)
 {
-	struct dq_udp_block **p;
-
+	/* The poller must not write into it any more */
 	pthread_mutex_lock(&v->lock);
-	if (b == v->cur) {
-		/* The poller must not write into it any more */
-		v->cur = NULL;
-		dq_asm_reset(&v->as);
-	} else if (b->state == DQ_BLK_QUEUED) {
-		for (p = &v->head; *p; p = &(*p)->next) {
-			if (*p == b) {
-				*p = b->next;
-				break;
-			}
-		}
-		for (v->tail = v->head; v->tail && v->tail->next; v->tail = v->tail->next)
-			;
-	}
+	dq_core_remove(&v->c, b);
 	pthread_mutex_unlock(&v->lock);
 
 	dq_mem_free(v->mem, b->data, b->mapped);
@@ -1455,18 +1115,9 @@ int dq_udp_enqueue(struct dq_udp_buffer *v, struct dq_udp_block *b, size_t bytes
 		ret = -EINVAL;
 	} else if (v->cancelled) {
 		ret = -ECANCELED;
-	} else if (v->fatal) {
-		b->state = DQ_BLK_ERROR;
-		b->err = v->fatal;
-		v->blocks_failed++;
 	} else {
-		b->state = DQ_BLK_QUEUED;
-		b->next = NULL;
-		if (v->tail)
-			v->tail->next = b;
-		else
-			v->head = b;
-		v->tail = b;
+		/* ERROR right away when the stream has failed */
+		dq_core_enqueue(&v->c, b);
 	}
 
 	pthread_mutex_unlock(&v->lock);
@@ -1607,21 +1258,21 @@ ssize_t dq_udp_read_attr(struct dq_udp_buffer *v, const char *name, char *dst, s
 		return idx;
 
 	pthread_mutex_lock(&v->lock);
-	c = v->rx.c;
-	zero_filled = v->as.zero_filled;
-	dropped = v->dropped_no_block;
-	overruns = v->overrun_events;
-	completed = v->blocks_completed;
-	failed = v->blocks_failed;
-	with_gaps = v->blocks_with_gaps;
-	last_error = v->last_error;
-	l2_rejected = v->l2_rejected;
-	l2_last = v->l2_last;
-	vlan = v->vlan_packets;
-	hds = v->hds_packets;
-	lossy = v->as.lossy;
-	have_stream = v->rx.started;
-	sid = v->rx.stream_id;
+	c = v->c.rx.c;
+	zero_filled = v->c.as.zero_filled;
+	dropped = v->c.dropped_no_block;
+	overruns = v->c.overrun_events;
+	completed = v->c.blocks_completed;
+	failed = v->c.blocks_failed;
+	with_gaps = v->c.blocks_with_gaps;
+	last_error = v->c.last_error;
+	l2_rejected = v->c.l2_rejected;
+	l2_last = v->c.l2_last;
+	vlan = v->c.vlan_packets;
+	hds = v->c.hds_packets;
+	lossy = v->c.as.lossy;
+	have_stream = v->c.rx.started;
+	sid = v->c.rx.stream_id;
 	pthread_mutex_unlock(&v->lock);
 
 	switch (idx) {
@@ -1716,7 +1367,7 @@ int dq_udp_write_attr(struct dq_udp_buffer *v, const char *name, const char *src
 	lossy = src[0] == '1';
 
 	pthread_mutex_lock(&v->lock);
-	v->as.lossy = lossy;
+	v->c.as.lossy = lossy;
 	pthread_mutex_unlock(&v->lock);
 
 	return 0;
